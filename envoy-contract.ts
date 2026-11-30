@@ -34,6 +34,12 @@ export function issueLink(raw: string, hosts: string[] = []) {
     (number ? `#${number}` : url.hostname);
   return { key, url: url.toString() };
 }
+/** The issue line that opens an Envoy's first message. bb joins a message's
+ * text parts with nothing between them, so it ends with a blank line. */
+export function issueText(issue: z.infer<typeof issueSchema>): string {
+  return `Linked issue: ${issue.key}\n${issue.url}\n\n`;
+}
+
 export function githubPr(raw: string) {
   const url = new URL(raw.trim());
   const match = /^\/([\w.-]+)\/([\w.-]+)\/pull\/([1-9]\d*)\/?$/u.exec(

@@ -21,7 +21,7 @@ import {
   type EnvoyChat,
   type EnvoyConfig,
 } from "./envoys.ts";
-import type { Envoy } from "./envoy-contract.ts";
+import { issueText, type Envoy } from "./envoy-contract.ts";
 import { nudgeSidebar, registerSidebarSection } from "./sidebar-section.ts";
 import { mentionContext, mentionItems } from "./mentions.ts";
 import { MissingCli, runDirect, type ModelChoice } from "./harness.ts";
@@ -641,7 +641,7 @@ export default async function plugin(bb: BbPluginApi) {
     await writeSages([...sages, sage]);
     const input = [
       ...(envoy.issue
-        ? [{ type: "text", text: `Linked issue: ${envoy.issue.key}\n${envoy.issue.url}`, mentions: [] }]
+        ? [{ type: "text", text: issueText(envoy.issue), mentions: [] }]
         : []),
       ...(launch.request.input as readonly Record<string, unknown>[]),
     ];

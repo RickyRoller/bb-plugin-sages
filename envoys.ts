@@ -13,6 +13,7 @@ import {
   envoyHostContract,
   specialistSchema,
   issueLink,
+  issueText,
   githubPr,
   taskName,
   type Envoy,
@@ -536,7 +537,7 @@ export async function registerEnvoys(
             ? [
                 {
                   type: "text" as const,
-                  text: `Linked issue: ${envoy.issue.key}\n${envoy.issue.url}`,
+                  text: issueText(envoy.issue),
                   mentions: [],
                 },
               ]
@@ -665,7 +666,7 @@ export async function registerEnvoys(
           input: [
             { type: "text", text: context, visibility: "agent-only", mentions: [] },
             ...(envoy.issue
-              ? [{ type: "text" as const, text: `Linked issue: ${envoy.issue.key}\n${envoy.issue.url}`, mentions: [] }]
+              ? [{ type: "text" as const, text: issueText(envoy.issue), mentions: [] }]
               : []),
             { type: "text", text: `${LANE_MARKER}\n${task}`, mentions: [] },
           ],
