@@ -495,6 +495,34 @@ export default async function plugin(bb: BbPluginApi) {
       if (sages.some((each) => each.id === chatId))
         updateSage(chatId, { name }).catch(() => {});
     },
+    firstThread: async (chatId) => {
+      let first: { id: string; createdAt: number } | null = null;
+      for (const archived of [false, true]) {
+        for (let offset = 0; ; offset += 100) {
+          const threads = await bb.sdk.threads.list({
+            originPluginId: "sages",
+            includeHidden: true,
+            archived,
+            limit: 100,
+            offset,
+          });
+          if (!threads.length) break;
+          const batch = await bb.sdk.threads.experimental_listPluginMetadata({
+            threadIds: threads.map((t) => t.id),
+          });
+          const ours = new Set(
+            batch.threads
+              .filter(({ metadata }) => metadata.sageId === chatId)
+              .map(({ threadId }) => threadId),
+          );
+          for (const thread of threads)
+            if (ours.has(thread.id) && (!first || thread.createdAt < first.createdAt))
+              first = thread;
+          if (threads.length < 100) break;
+        }
+      }
+      return first?.id ?? null;
+    },
   } satisfies EnvoyChat);
   /** Turn threads the user started or joined, so an Envoy's chat knows not to report to its sage. */
   const userTurnThreads = new Set<string>();

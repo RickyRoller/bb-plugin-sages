@@ -227,6 +227,7 @@ bb sages envoy show <id>
 bb sages envoy pr <id> https://github.com/owner/repo/pull/123
 bb sages envoy park|resume|complete|cancel <id>
 bb sages envoy recover <id>
+bb sages envoy regenerate-title <id>
 ```
 
 Every command accepts `--json`.

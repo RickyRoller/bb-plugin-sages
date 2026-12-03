@@ -675,6 +675,9 @@ function EnvoyDetails({
     };
   }, [sdk, envoy.projectId, envoy.threadId, envoy.environmentId]);
   const [name, setName] = useState(envoy.name);
+  // The shown title follows the record, and a regenerated one before it refreshes.
+  const [title, setTitle] = useState(envoy.name);
+  useEffect(() => setTitle(envoy.name), [envoy.name]);
   const [issue, setIssue] = useState(envoy.issue?.url ?? "");
   const [prUrl, setPrUrl] = useState("");
   const [pending, setPending] = useState(false);
@@ -692,7 +695,16 @@ function EnvoyDetails({
     }
   }
   const edited =
-    name.trim() !== envoy.name || issue.trim() !== (envoy.issue?.url ?? "");
+    name.trim() !== title || issue.trim() !== (envoy.issue?.url ?? "");
+  const [regenerating, setRegenerating] = useState(false);
+  const regenerate = () => {
+    setRegenerating(true);
+    void run(async () => {
+      const updated = await rpc.call("envoys_regenerate_title", { id: envoy.id });
+      setTitle(updated.name);
+      setName(updated.name);
+    }).finally(() => setRegenerating(false));
+  };
   const setLifecycle = (lifecycle: keyof typeof ACTIONS) =>
     void run(() => rpc.call("envoys_lifecycle", { id: envoy.id, lifecycle }));
   const rows: [string, string | undefined, string?][] = envoy.chatId
@@ -713,7 +725,7 @@ function EnvoyDetails({
       <DialogContent className="flex max-h-[90vh] max-w-2xl flex-col gap-5 overflow-hidden">
         <DialogHeader className="space-y-2 pr-6">
           <DialogTitle className="text-lg leading-snug">
-            {envoy.name}
+            {title}
           </DialogTitle>
           <DialogDescription asChild>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
@@ -848,12 +860,25 @@ function EnvoyDetails({
             <div className="grid gap-3 sm:grid-cols-2">
               <label className="space-y-1">
                 <span className="text-xs text-muted-foreground">Name</span>
-                <Input
-                  className="h-8 text-sm"
-                  value={name}
-                  maxLength={80}
-                  onChange={(e) => setName(e.target.value)}
-                />
+                <div className="flex gap-1">
+                  <Input
+                    className="h-8 text-sm"
+                    value={name}
+                    maxLength={80}
+                    onChange={(e) => setName(e.target.value)}
+                  />
+                  <Hint text="Replace the name with a title generated from the task">
+                    <Button
+                      className="h-8 shrink-0 px-2 text-xs"
+                      disabled={pending}
+                      size="sm"
+                      variant="outline"
+                      onClick={regenerate}
+                    >
+                      {regenerating ? "Regenerating…" : "Regenerate"}
+                    </Button>
+                  </Hint>
+                </div>
               </label>
               <label className="space-y-1">
                 <span className="text-xs text-muted-foreground">

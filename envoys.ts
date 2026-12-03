@@ -66,6 +66,7 @@ export const ENVOY_USAGE = [
   "  bb sages envoy pr <id> <github-pr-url> [--json]",
   "  bb sages envoy tell <id> <message> [--json]",
   "  bb sages envoy recover <id> [--json]",
+  "  bb sages envoy regenerate-title <id> [--json]",
   "",
   "create starts the Envoy's chat, which opens lanes: visible threads, each in a",
   "fresh worktree from a project's default branch, one per repo or PR. --project",
@@ -73,6 +74,8 @@ export const ENVOY_USAGE = [
   "ids from bb project list). --issue is a full https issue link.",
   "Reuse --request-id to make a retried",
   "create a no-op. tell brings a message into the Envoy's chat as a new turn.",
+  "regenerate-title replaces the Envoy's name with BB's generated title for its",
+  "task. An <id> may be any unique prefix of the Envoy's id.",
 ].join("\n");
 
 /** What an Envoy is created from outside its dialog: the CLI and sage turns. */
@@ -111,6 +114,8 @@ export type EnvoyChat = {
   userTurn(threadId: string): boolean;
   /** Renames the chat with its Envoy. */
   rename(chatId: string, name: string): void;
+  /** The chat's oldest turn thread, archived or not; null when there is none. */
+  firstThread(chatId: string): Promise<string | null>;
 };
 /** What an Envoy tells the sage that started it. */
 export type EnvoyReport = (
@@ -307,6 +312,14 @@ export async function registerEnvoys(
     const envoy = records.get(id);
     if (!envoy) throw new Error(`No Envoy with id ${id}`);
     return envoy;
+  }
+  /** The id of the Envoy whose id is, or uniquely starts with, given. */
+  function resolveId(given: string) {
+    if (records.has(given)) return given;
+    const matches = [...records.keys()].filter((id) => id.startsWith(given));
+    if (matches.length > 1) throw new Error(`Envoy id ${given} is ambiguous: ${matches.join(", ")}`);
+    if (!matches[0]) throw new Error(`No Envoy with id ${given}`);
+    return matches[0];
   }
   function update(id: string, patch: Partial<Envoy>) {
     const envoy = envoySchema.parse({
@@ -572,9 +585,10 @@ export async function registerEnvoys(
     if (envoy.chatId) return envoy;
     if (!chat) return update(id, { creation: "failed", error: "Envoy chats are unavailable" });
     try {
-      const chatId = await chat.open(envoy, launchData(id), (threadId) =>
-        generateTitle(id, threadId),
-      );
+      const chatId = await chat.open(envoy, launchData(id), (threadId) => {
+        if (records.has(id)) update(id, { firstThreadId: threadId });
+        generateTitle(id, threadId);
+      });
       return update(id, {
         chatId,
         creation: "ready",
@@ -588,6 +602,19 @@ export async function registerEnvoys(
       });
     }
   }
+  /** BB's generated title for a thread; rejects when there is none. */
+  async function titleOf(threadId: string) {
+    const updated = await bb.sdk.threads.experimental_regenerateTitle({ threadId });
+    const title = updated.title?.trim();
+    if (!title) throw new Error(`BB generated no title for thread ${threadId}`);
+    return title.slice(0, 80);
+  }
+  /** Names the Envoy (and its chat) with a generated title. */
+  function applyTitle(id: string, title: string) {
+    const envoy = get(id);
+    if (envoy.chatId) chat?.rename(envoy.chatId, title);
+    return update(id, { name: title, nameSource: "generated" });
+  }
   /**
    * Replaces an auto-derived placeholder name with a generated title from BB's
    * thread-title AI service, unless the user explicitly named or renamed it.
@@ -596,23 +623,34 @@ export async function registerEnvoys(
     const initial = records.get(id);
     if (!initial || initial.nameSource !== "generated") return;
 
-    void Promise.resolve()
-      .then(() => bb.sdk.threads.experimental_regenerateTitle({ threadId }))
-      .then((updated) => {
-        const title = updated.title?.trim();
-        if (!title) return;
-
-        return serial(id, async () => {
+    void titleOf(threadId)
+      .then((title) =>
+        serial(id, async () => {
           const current = records.get(id);
           if (!current || current.nameSource !== "generated" || current.name === title)
             return;
-          if (current.chatId) chat?.rename(current.chatId, title);
-          update(id, { name: title });
-        });
-      })
+          applyTitle(id, title);
+        }),
+      )
       .catch((error) => {
         bb.log.warn(`could not generate Envoy title for ${id}: ${errorText(error)}`);
       });
+  }
+  /**
+   * Regenerates the Envoy's name on demand from the thread holding its task:
+   * an older Envoy's own thread, or a chat's first turn. Replaces any name.
+   */
+  function regenerateTitle(id: string) {
+    return serial(id, async () => {
+      const envoy = get(id);
+      let threadId = envoy.chatId ? envoy.firstThreadId : envoy.threadId;
+      if (!threadId && envoy.chatId && chat) {
+        threadId = await chat.firstThread(envoy.chatId);
+        if (threadId) update(id, { firstThreadId: threadId });
+      }
+      if (!threadId) throw new Error(`Envoy ${id} has no thread to generate a title from`);
+      return applyTitle(id, await titleOf(threadId));
+    });
   }
   /**
    * Opens a lane: a visible thread in a fresh worktree from the project's
@@ -1242,6 +1280,7 @@ export async function registerEnvoys(
           ...(name ? { name, nameSource: "explicit" as const } : {}),
         });
       }),
+    envoys_regenerate_title: ({ id }) => regenerateTitle(id),
     envoys_lifecycle: ({ id, lifecycle: state }) => lifecycle(id, state),
     envoys_pr: ({ id, url, action }) => prAction(id, url, action),
     envoys_specialists: async () => {
@@ -1629,18 +1668,25 @@ export async function registerEnvoys(
     },
     async runCli(argv: string[], ctx: PluginCliContext) {
       try {
-        const [command, id, ...rest] = argv;
+        const [command, given, ...rest] = argv;
         if (
           command === undefined ||
           argv.includes("--help") ||
           argv.includes("-h")
         )
           return { exitCode: 0, stdout: ENVOY_USAGE };
+        const id =
+          given && command !== "list" && command !== "create" ? resolveId(given) : given;
         let value: unknown;
         if (command === "list") value = [...records.values()];
         else if (command === "show" && id) value = get(id);
         else if (command === "recover" && id)
           value = await serial(id, () => launch(id));
+        else if (command === "regenerate-title" && id) {
+          const envoy = await regenerateTitle(id);
+          if (!argv.includes("--json")) return { exitCode: 0, stdout: envoy.name };
+          value = envoy;
+        }
         else if (
           ["park", "resume", "complete", "cancel"].includes(command ?? "") &&
           id

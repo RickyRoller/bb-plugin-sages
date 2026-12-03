@@ -408,3 +408,48 @@ test("a sage page knows when the running turn's agent waits on the user", async 
   }
   assert.equal(listeners.length, 0, "leaving the page stops listening");
 });
+
+test("the details dialog regenerates the Envoy's name and shows the new title", async () => {
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  const calls = [];
+  const action = app.threadActions.find((entry) => entry.id === "envoy");
+  const slot = renderSlot(
+    { component: makeHeaderActionHarness(action, "thread-1") },
+    {},
+    {
+      sdk,
+      rpc: {
+        envoys_get: () => envoy,
+        envoys_regenerate_title: async (input) => {
+          calls.push(input);
+          if (calls.length === 1) throw new Error("No title service");
+          await gate;
+          return { ...envoy, name: "Fix startup crash on login" };
+        },
+      },
+    },
+  );
+  try {
+    await waitFor(() => assert.ok(slot.queryByText("Envoy")));
+    fireEvent.click(slot.getByText("Envoy"));
+    await waitFor(() => assert.ok(slot.queryByText("Regenerate")));
+    fireEvent.click(slot.getByText("Regenerate"));
+    await waitFor(() => assert.ok(slot.queryByText("No title service")));
+    fireEvent.click(slot.getByText("Regenerate"));
+    await waitFor(() => assert.ok(slot.queryByText("Regenerating…")));
+    assert.equal(slot.getByText("Regenerating…").closest("button").disabled, true);
+    assert.equal(slot.queryByText("No title service"), null);
+    await act(async () => release());
+    await waitFor(() => assert.ok(slot.queryByText("Regenerate")));
+    assert.deepEqual(calls, [{ id: envoy.id }, { id: envoy.id }]);
+    assert.ok(
+      [...document.querySelectorAll("input")].some(
+        (input) => input.value === "Fix startup crash on login",
+      ),
+    );
+    assert.ok(slot.queryByRole("heading", { name: "Fix startup crash on login" }));
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});

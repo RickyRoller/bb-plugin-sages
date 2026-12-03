@@ -84,6 +84,10 @@ with Envoy creation.
   creation response; it does not resend ambiguous spawns. A definite rejected
   launch can be relaunched; an unthreaded task can also be cancelled. Retry known agent or
   workspace failures in the native task thread.
+- `bb sages envoy regenerate-title <id>` replaces the Envoy's name with BB's
+  generated title for its task (an older Envoy's thread, or its chat's first
+  turn) and prints it. The details dialog's Regenerate button does the same.
+  Envoy ids may be given as any unique prefix.
 
 For a project listed in Sages' `envoyPreparedProjects` setting, use its dedicated
 base-checkout project ID in `--project`. Creation first fast-forwards the clean default

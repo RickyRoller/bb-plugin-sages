@@ -52,6 +52,10 @@ async function setup(
     chat?: boolean;
     /** Stub for threads.experimental_regenerateTitle. */
     regenerateTitle?: (threadId: string) => Promise<{ title: string | null }>;
+    /** The chat starts its first turn without reporting the thread, as before firstThreadId. */
+    unreportedFirstThread?: boolean;
+    /** What the chat's firstThread scan finds. */
+    firstThread?: (chatId: string) => string | null;
   } = {},
 ) {
   /** What the fake chat was asked to do. */
@@ -227,7 +231,7 @@ async function setup(
     ? {
         open: async (envoy, _launch, onFirstThread) => {
           chatLog.opened.push(envoy.id);
-          onFirstThread?.(`turn:${envoy.id}`);
+          if (!options.unreportedFirstThread) onFirstThread?.(`turn:${envoy.id}`);
           return `chat-${envoy.id}`;
         },
         deliver: (chatId, notice, report, start) =>
@@ -239,6 +243,7 @@ async function setup(
           threadId.startsWith("turn:") ? threadId.slice(5) : null,
         userTurn: (threadId) => userTurnIds.has(threadId),
         rename: (chatId, name) => void chatLog.renamed.push({ chatId, name }),
+        firstThread: async (chatId) => options.firstThread?.(chatId) ?? null,
       }
     : null);
   async function sweep() {
@@ -1379,6 +1384,135 @@ test("a failing title generator keeps the fallback placeholder without failing c
     assert.equal(current.creation, "ready");
     assert.equal(current.name, "Fix login crash");
     assert.equal(current.error, null);
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("regenerating a chat Envoy's title uses its stored first thread and replaces an explicit name", async () => {
+  const regenerated: string[] = [];
+  let next = "First generated title";
+  const s = await setup({
+    chat: true,
+    regenerateTitle: async (threadId) => {
+      regenerated.push(threadId);
+      return { title: next };
+    },
+  });
+  try {
+    const envoy = (await s.create()) as Envoy;
+    await flushMicrotasks();
+    assert.equal(s.helpers.get(envoy.id)!.firstThreadId, `turn:${envoy.id}`);
+    await s.harness.behavior.callRpc("envoys_update", { id: envoy.id, name: "Renamed by user" });
+    next = "  Regenerated on demand  ";
+    const updated = (await s.harness.behavior.callRpc("envoys_regenerate_title", {
+      id: envoy.id,
+    })) as Envoy;
+    assert.deepEqual(regenerated, [`turn:${envoy.id}`, `turn:${envoy.id}`]);
+    assert.equal(updated.name, "Regenerated on demand");
+    assert.equal(updated.nameSource, "generated");
+    assert.deepEqual(s.chatLog.renamed.at(-1), {
+      chatId: `chat-${envoy.id}`,
+      name: "Regenerated on demand",
+    });
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("an Envoy from before firstThreadId finds its chat's first thread once and keeps it", async () => {
+  const scanned: string[] = [];
+  const regenerated: string[] = [];
+  const s = await setup({
+    chat: true,
+    unreportedFirstThread: true,
+    firstThread: (chatId) => {
+      scanned.push(chatId);
+      return "turn-oldest";
+    },
+    regenerateTitle: async (threadId) => {
+      regenerated.push(threadId);
+      return { title: "Title from the directive" };
+    },
+  });
+  try {
+    const envoy = (await s.create()) as Envoy;
+    assert.equal(envoy.firstThreadId, null);
+    const cli = await s.helpers.runCli(
+      ["regenerate-title", envoy.id.slice(0, 8)],
+      {} as any,
+    );
+    assert.equal(cli.exitCode, 0, cli.stderr);
+    assert.equal(cli.stdout, "Title from the directive");
+    assert.equal(s.helpers.get(envoy.id)!.firstThreadId, "turn-oldest");
+    await s.harness.behavior.callRpc("envoys_regenerate_title", { id: envoy.id });
+    assert.deepEqual(scanned, [`chat-${envoy.id}`]);
+    assert.deepEqual(regenerated, ["turn-oldest", "turn-oldest"]);
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("regenerating an older thread Envoy's title uses its own thread", async () => {
+  const regenerated: string[] = [];
+  const s = await setup({
+    regenerateTitle: async (threadId) => {
+      regenerated.push(threadId);
+      return { title: "Generated from the thread" };
+    },
+  });
+  try {
+    const envoy = (await s.harness.behavior.callRpc("envoys_create", {
+      ...request,
+      name: "Explicit name",
+    })) as Envoy;
+    await flushMicrotasks();
+    assert.deepEqual(regenerated, []);
+    const updated = (await s.harness.behavior.callRpc("envoys_regenerate_title", {
+      id: envoy.id,
+    })) as Envoy;
+    assert.deepEqual(regenerated, [envoy.threadId]);
+    assert.equal(updated.name, "Generated from the thread");
+    assert.equal(updated.nameSource, "generated");
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("regenerating fails clearly without a source thread, a title or a matching Envoy", async () => {
+  let title: string | null = "Unused";
+  const s = await setup({
+    chat: true,
+    unreportedFirstThread: true,
+    regenerateTitle: async () => ({ title }),
+  });
+  try {
+    const envoy = (await s.create()) as Envoy;
+    await assert.rejects(
+      s.harness.behavior.callRpc("envoys_regenerate_title", { id: envoy.id }),
+      /has no thread to generate a title from/,
+    );
+    await assert.rejects(
+      s.harness.behavior.callRpc("envoys_regenerate_title", { id: "missing" }),
+      /No Envoy with id missing/,
+    );
+    const cli = await s.helpers.runCli(["regenerate-title", "zzz"], {} as any);
+    assert.equal(cli.exitCode, 1);
+    assert.match(cli.stderr!, /No Envoy with id zzz/);
+    title = "   ";
+    const thread = await setup({ regenerateTitle: async () => ({ title }) });
+    try {
+      const legacy = (await thread.create()) as Envoy;
+      await flushMicrotasks();
+      await assert.rejects(
+        thread.harness.behavior.callRpc("envoys_regenerate_title", { id: legacy.id }),
+        /generated no title/,
+      );
+      assert.equal(thread.helpers.get(legacy.id)!.name, "Fix login crash");
+    } finally {
+      await thread.harness.lifecycle.dispose();
+    }
+    assert.equal(s.helpers.get(envoy.id)!.name, "Fix login crash");
   } finally {
     await s.harness.lifecycle.dispose();
   }

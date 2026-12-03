@@ -122,6 +122,8 @@ export const envoySchema = z.object({
    * an older Envoy that is one thread (threadId) itself.
    */
   chatId: z.string().nullable().default(null),
+  /** The chat's first turn thread, which holds the directive its title comes from. */
+  firstThreadId: z.string().nullable().default(null),
   /** "chat" for an Envoy that coordinates lanes from its chat; "thread" for an older one. */
   kind: z.enum(["chat", "thread"]).default("thread"),
   lanes: z.array(laneSchema).default([]),
@@ -204,6 +206,8 @@ export const envoyRpcContract = defineRpcContract({
     }),
     output: envoySchema,
   },
+  /** Regenerates the Envoy's name with BB's thread-title AI, replacing any name. */
+  envoys_regenerate_title: { input: z.object({ id: z.string() }), output: envoySchema },
   envoys_lifecycle: {
     input: z.object({
       id: z.string(),
