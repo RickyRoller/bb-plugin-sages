@@ -179,11 +179,42 @@ test("task list opens the primary thread and renders the issue as a separate lin
   }
 });
 
+function makeHeaderActionHarness(registration, threadId) {
+  const thread = { id: threadId, projectId: "project-1" };
+  return function HeaderHarness() {
+    const data = registration.useData({
+      threadIds: [threadId],
+      experimental_threads: [thread],
+    });
+    const action = registration.item({ thread, data });
+    const Overlay = app.appOverlays[0].component;
+    const button = action
+      ? React.createElement(
+          "button",
+          {
+            type: "button",
+            onClick: () => action.run({ requestRename() {} }),
+          },
+          action.label,
+        )
+      : null;
+    return React.createElement(
+      React.Fragment,
+      null,
+      button,
+      React.createElement(Overlay, null),
+    );
+  };
+}
+const React = await import("react");
+
 test("chat header exposes task details and attaches a PR without making it ready", async () => {
   let attached;
+  const action = app.threadActions.find((entry) => entry.id === "envoy");
+  assert.equal(action?.placement, "header");
   const slot = renderSlot(
-    app.threadHeaderActions[0],
-    { threadId: "thread-1", projectId: "project-1", isCompactViewport: false },
+    { component: makeHeaderActionHarness(action, "thread-1") },
+    {},
     {
       sdk,
       rpc: {
@@ -308,9 +339,11 @@ test("a lane's header is one Envoy button whose dialog opens the Envoy's chat", 
       },
     ],
   };
+  const action = app.threadActions.find((entry) => entry.id === "envoy");
+  assert.equal(action?.placement, "header");
   const slot = renderSlot(
-    app.threadHeaderActions[0],
-    { threadId: "thread-1", projectId: "project-1", isCompactViewport: false },
+    { component: makeHeaderActionHarness(action, "thread-1") },
+    {},
     { sdk, rpc: { envoys_get: () => chatEnvoy } },
   );
   try {

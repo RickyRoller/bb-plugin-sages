@@ -7,7 +7,7 @@ import {
   makeMessageDispatchHookContext,
 } from "@get-bb/plugin-sdk/testing";
 import { registerEnvoys, WATCHER_SCRIPT, type EnvoyConfig } from "./envoys.ts";
-import { githubPr, issueLink } from "./envoy-contract.ts";
+import { githubPr, issueLink, type Envoy } from "./envoy-contract.ts";
 
 const specialist = {
   name: "ready-pr",
@@ -50,6 +50,8 @@ async function setup(
     lifecycleListeners?: Record<string, (input: any) => unknown>;
     /** Envoys get a chat (this fake) and work in lanes. */
     chat?: boolean;
+    /** Stub for threads.experimental_regenerateTitle. */
+    regenerateTitle?: (threadId: string) => Promise<{ title: string | null }>;
   } = {},
 ) {
   /** What the fake chat was asked to do. */
@@ -57,6 +59,7 @@ async function setup(
     opened: [] as string[],
     delivered: [] as { chatId: string; notice: string; report: string; start: boolean }[],
     stopped: [] as string[],
+    renamed: [] as { chatId: string; name: string }[],
   };
   const userTurnIds = new Set<string>();
   /** The Automations plugin's records, as its RPCs see them. */
@@ -155,6 +158,14 @@ async function setup(
         update: async () => ({}),
         send: async () => ({}),
         output: async () => ({ output: "Fixed and verified" }),
+        ...(options.regenerateTitle
+          ? {
+              experimental_regenerateTitle: async ({ threadId }: { threadId: string }) => ({
+                ...makeThreadResponse({ id: threadId, projectId: "project-1" }),
+                ...(await options.regenerateTitle!(threadId)),
+              }),
+            }
+          : {}),
       },
       plugins: {
         experimental_discoverRpc: async () =>
@@ -214,8 +225,9 @@ async function setup(
   }), (envoy, outcome, text) => reports.push({ name: envoy.name, outcome, text }),
   options.chat
     ? {
-        open: async (envoy) => {
+        open: async (envoy, _launch, onFirstThread) => {
           chatLog.opened.push(envoy.id);
+          onFirstThread?.(`turn:${envoy.id}`);
           return `chat-${envoy.id}`;
         },
         deliver: (chatId, notice, report, start) =>
@@ -226,7 +238,7 @@ async function setup(
         envoyOfTurn: async (threadId) =>
           threadId.startsWith("turn:") ? threadId.slice(5) : null,
         userTurn: (threadId) => userTurnIds.has(threadId),
-        rename: () => {},
+        rename: (chatId, name) => void chatLog.renamed.push({ chatId, name }),
       }
     : null);
   async function sweep() {
@@ -1275,6 +1287,98 @@ test("an Envoy's chat reports to its sage only on turns the user did not start",
     assert.match(String(await ask(`turn:${envoy.id}`)), /Sent to the sage "Planner"\. Its reply arrives in this chat/);
     assert.equal(s.reports.length, 1);
     assert.match(s.helpers.chatInstructions(envoy.id), /The sage "Planner" started you/);
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+async function flushMicrotasks(turns = 6) {
+  for (let i = 0; i < turns; i++) await Promise.resolve();
+}
+
+test("an Envoy replaces its placeholder name with BB's generated title, renaming its chat too", async () => {
+  const regenerated: string[] = [];
+  const s = await setup({
+    chat: true,
+    regenerateTitle: async (threadId) => {
+      regenerated.push(threadId);
+      return { title: "Fix login crash on startup" };
+    },
+  });
+  try {
+    const envoy = (await s.create()) as Envoy;
+    assert.equal(envoy.name, "Fix login crash");
+    assert.equal(envoy.nameSource, "generated");
+    await flushMicrotasks();
+    assert.deepEqual(regenerated, [`turn:${envoy.id}`]);
+    const updated = s.helpers.get(envoy.id)!;
+    assert.equal(updated.name, "Fix login crash on startup");
+    assert.equal(updated.nameSource, "generated");
+    assert.deepEqual(s.chatLog.renamed, [
+      { chatId: `chat-${envoy.id}`, name: "Fix login crash on startup" },
+    ]);
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("an explicit name or a rename in flight is never overwritten by title generation", async () => {
+  let resolveTitle!: (value: { title: string }) => void;
+  const pending = new Promise<{ title: string }>((resolve) => {
+    resolveTitle = resolve;
+  });
+  const regenerated: string[] = [];
+  const s = await setup({
+    chat: true,
+    regenerateTitle: (threadId) => {
+      regenerated.push(threadId);
+      return pending;
+    },
+  });
+  try {
+    const named = (await s.harness.behavior.callRpc("envoys_create", {
+      ...request,
+      requestId: "explicit-1",
+      name: "My explicit title",
+    })) as Envoy;
+    await flushMicrotasks();
+    assert.deepEqual(regenerated, []);
+    assert.equal(named.name, "My explicit title");
+
+    const auto = (await s.create()) as Envoy;
+    await flushMicrotasks();
+    assert.deepEqual(regenerated, [`turn:${auto.id}`]);
+    await s.harness.behavior.callRpc("envoys_update", {
+      id: auto.id,
+      name: "Renamed by user",
+    });
+    resolveTitle({ title: "Stale generated title" });
+    await flushMicrotasks();
+    const current = s.helpers.get(auto.id)!;
+    assert.equal(current.name, "Renamed by user");
+    assert.equal(current.nameSource, "explicit");
+    assert.deepEqual(s.chatLog.renamed, [
+      { chatId: `chat-${auto.id}`, name: "Renamed by user" },
+    ]);
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("a failing title generator keeps the fallback placeholder without failing creation", async () => {
+  const s = await setup({
+    chat: true,
+    regenerateTitle: async () => {
+      throw new Error("AI service unavailable");
+    },
+  });
+  try {
+    const envoy = (await s.create()) as Envoy;
+    await flushMicrotasks();
+    const current = s.helpers.get(envoy.id)!;
+    assert.equal(current.creation, "ready");
+    assert.equal(current.name, "Fix login crash");
+    assert.equal(current.error, null);
   } finally {
     await s.harness.lifecycle.dispose();
   }

@@ -90,8 +90,15 @@ export type EnvoyTask = {
  * endless chat whose turns are short-lived hidden threads.
  */
 export type EnvoyChat = {
-  /** Creates the chat and starts its first turn on the directive; its id. */
-  open(envoy: Envoy, launch: { request: NewThreadRequest }): Promise<string>;
+  /**
+   * Creates the chat and starts its first turn on the directive; returns its
+   * id, calling onFirstThread once that turn's thread exists.
+   */
+  open(
+    envoy: Envoy,
+    launch: { request: NewThreadRequest },
+    onFirstThread?: (threadId: string) => void,
+  ): Promise<string>;
   /** Brings a message in: as a new turn (or into the running one) when start, else only logged. */
   deliver(chatId: string, notice: string, report: string, start: boolean): void;
   /** Stops the chat's running turn, if any. */
@@ -545,7 +552,9 @@ export async function registerEnvoys(
           ...launch.request.input,
         ],
       });
-      return adopt(id, thread);
+      const adopted = adopt(id, thread);
+      generateTitle(id, thread.id);
+      return adopted;
     } catch (error) {
       // Spawn can commit before its response is interrupted. Recovery never
       // resends an uncertain launch, even if the new thread is not visible yet.
@@ -563,7 +572,9 @@ export async function registerEnvoys(
     if (envoy.chatId) return envoy;
     if (!chat) return update(id, { creation: "failed", error: "Envoy chats are unavailable" });
     try {
-      const chatId = await chat.open(envoy, launchData(id));
+      const chatId = await chat.open(envoy, launchData(id), (threadId) =>
+        generateTitle(id, threadId),
+      );
       return update(id, {
         chatId,
         creation: "ready",
@@ -576,6 +587,32 @@ export async function registerEnvoys(
         error: `Could not start the Envoy's chat: ${errorText(error)}`,
       });
     }
+  }
+  /**
+   * Replaces an auto-derived placeholder name with a generated title from BB's
+   * thread-title AI service, unless the user explicitly named or renamed it.
+   */
+  function generateTitle(id: string, threadId: string) {
+    const initial = records.get(id);
+    if (!initial || initial.nameSource !== "generated") return;
+
+    void Promise.resolve()
+      .then(() => bb.sdk.threads.experimental_regenerateTitle({ threadId }))
+      .then((updated) => {
+        const title = updated.title?.trim();
+        if (!title) return;
+
+        return serial(id, async () => {
+          const current = records.get(id);
+          if (!current || current.nameSource !== "generated" || current.name === title)
+            return;
+          if (current.chatId) chat?.rename(current.chatId, title);
+          update(id, { name: title });
+        });
+      })
+      .catch((error) => {
+        bb.log.warn(`could not generate Envoy title for ${id}: ${errorText(error)}`);
+      });
   }
   /**
    * Opens a lane: a visible thread in a fresh worktree from the project's

@@ -15,7 +15,7 @@ import {
   useSdk,
   UrlLink,
   type PluginAppBuilder,
-  type PluginThreadHeaderActionProps,
+  type PluginThreadActionDataInput,
   type NewThreadRequest,
   type NewThreadComposerProps,
 } from "@get-bb/plugin-sdk/app";
@@ -36,6 +36,7 @@ import {
 } from "./components/ui/dialog";
 
 const OPEN_EVENT = "sages:new-envoy";
+const DETAILS_EVENT = "sages:envoy-details";
 const errorText = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 const SELECT = "h-9 rounded-md border border-input bg-transparent px-3 text-sm";
@@ -200,20 +201,59 @@ function NewEnvoyDialog({
     </Dialog>
   );
 }
+type ThreadEnvoy = Envoy & { laneId: string | null };
+type DetailsEventDetail = { threadId: string; envoy: ThreadEnvoy };
+
 function EnvoyOverlay() {
+  const rpc = useRpc<typeof envoyRpcContract>();
   const [creation, setCreation] = useState<{ projectId?: string } | null>(null);
+  const [details, setDetails] = useState<DetailsEventDetail | null>(null);
+
   useEffect(() => {
-    const open = (event: Event) =>
+    const openCreate = (event: Event) => {
       setCreation((event as CustomEvent<{ projectId?: string }>).detail ?? {});
-    window.addEventListener(OPEN_EVENT, open);
-    return () => window.removeEventListener(OPEN_EVENT, open);
+    };
+    const openDetails = (event: Event) => {
+      setDetails((event as CustomEvent<DetailsEventDetail>).detail ?? null);
+    };
+
+    window.addEventListener(OPEN_EVENT, openCreate);
+    window.addEventListener(DETAILS_EVENT, openDetails);
+    return () => {
+      window.removeEventListener(OPEN_EVENT, openCreate);
+      window.removeEventListener(DETAILS_EVENT, openDetails);
+    };
   }, []);
-  return creation ? (
-    <NewEnvoyDialog
-      initialProject={creation.projectId}
-      onClose={() => setCreation(null)}
-    />
-  ) : null;
+
+  const refreshDetails = useCallback(() => {
+    if (!details) return;
+    const { threadId } = details;
+    void rpc.call("envoys_get", { threadId }).then(
+      (envoy) => {
+        if (!envoy) return;
+        setDetails((current) =>
+          current?.threadId === threadId ? { threadId, envoy } : current,
+        );
+      },
+      () => {},
+    );
+  }, [rpc, details?.threadId]);
+
+  useRealtime("envoys-changed", refreshDetails);
+
+  return (
+    <>
+      {creation ? (
+        <NewEnvoyDialog
+          initialProject={creation.projectId}
+          onClose={() => setCreation(null)}
+        />
+      ) : null}
+      {details ? (
+        <EnvoyDetails envoy={details.envoy} onClose={() => setDetails(null)} />
+      ) : null}
+    </>
+  );
 }
 function useEnvoys() {
   const rpc = useRpc<typeof envoyRpcContract>();
@@ -379,30 +419,31 @@ export function EnvoyList() {
     </div>
   );
 }
-function EnvoyHeader({ threadId }: PluginThreadHeaderActionProps) {
+function useThreadEnvoys({ threadIds }: PluginThreadActionDataInput) {
   const rpc = useRpc<typeof envoyRpcContract>();
-  const [envoy, setEnvoy] = useState<(Envoy & { laneId: string | null }) | null>(null);
-  const [open, setOpen] = useState(false);
+  const [byThread, setByThread] = useState<Record<string, Envoy & { laneId: string | null }>>({});
+  const key = threadIds.join(",");
   const refresh = useCallback(() => {
-    rpc.call("envoys_get", { threadId }).then(setEnvoy, () => setEnvoy(null));
-  }, [rpc, threadId]);
+    if (threadIds.length === 0) {
+      setByThread({});
+      return;
+    }
+    void Promise.all(
+      threadIds.map(async (threadId) => [
+        threadId,
+        await rpc.call("envoys_get", { threadId }).catch(() => null),
+      ] as const),
+    ).then((entries) => {
+      const next: Record<string, Envoy & { laneId: string | null }> = {};
+      for (const [threadId, envoy] of entries) {
+        if (envoy) next[threadId] = envoy;
+      }
+      setByThread(next);
+    });
+  }, [rpc, key]);
   useEffect(refresh, [refresh]);
   useRealtime("envoys-changed", refresh);
-  if (!envoy) return null;
-  return (
-    <>
-      <Button
-        variant="ghost"
-        className="h-7 px-2 text-xs"
-        onClick={() => setOpen(true)}
-      >
-        Envoy
-      </Button>
-      {open ? (
-        <EnvoyDetails envoy={envoy} onClose={() => setOpen(false)} />
-      ) : null}
-    </>
-  );
+  return byThread;
 }
 /** An Envoy's lanes: each a thread, with its project, state and PRs. */
 function LaneList({
@@ -909,9 +950,25 @@ export function registerEnvoyApp(app: PluginAppBuilder) {
     title: "New Envoy",
     run: ({ projectId }) => openNewEnvoy(projectId ?? undefined),
   });
-  app.slots.experimental_threadHeaderAction({
+  app.slots.experimental_threadAction({
     id: "envoy",
     title: "Envoy task",
-    component: EnvoyHeader,
+    icon: "Compass",
+    group: "sages",
+    placement: "header",
+    useData: useThreadEnvoys,
+    item: ({ thread, data }) => {
+      const envoy = data[thread.id];
+      if (!envoy) return null;
+      return {
+        label: "Envoy",
+        icon: "Compass",
+        run: () => {
+          window.dispatchEvent(
+            new CustomEvent(DETAILS_EVENT, { detail: { threadId: thread.id, envoy } }),
+          );
+        },
+      };
+    },
   });
 }

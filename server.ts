@@ -460,7 +460,7 @@ export default async function plugin(bb: BbPluginApi) {
       laneModel: preferences.laneModel,
     };
   }, (envoy, outcome, text) => reportEnvoy(envoy, outcome, text), {
-    open: (envoy, launch) => openEnvoyChat(envoy, launch),
+    open: (envoy, launch, onFirstThread) => openEnvoyChat(envoy, launch, onFirstThread),
     deliver: (chatId, notice, report, start) => {
       serial(chatId, async () => {
         if (!start) {
@@ -594,6 +594,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function openEnvoyChat(
     envoy: Envoy,
     launch: { request: { input: readonly unknown[] } },
+    onFirstThread?: (threadId: string) => void,
   ): Promise<string> {
     const existing = sages.find((each) => each.envoyId === envoy.id);
     if (existing) return existing.id;
@@ -645,15 +646,16 @@ export default async function plugin(bb: BbPluginApi) {
         : []),
       ...(launch.request.input as readonly Record<string, unknown>[]),
     ];
-    serial(sage.id, () =>
-      send(
+    serial(sage.id, async () => {
+      const started = await send(
         sage.id,
         turnRequestSchema.parse({ ...sage.defaults, input }),
         envoy.reportTo
           ? { kind: "work", log: `[sage ${envoy.reportTo.name}] task:\n${envoy.directive}` }
           : undefined,
-      ),
-    ).catch((cause) =>
+      );
+      if (started.threadId) onFirstThread?.(started.threadId);
+    }).catch((cause) =>
       updateSage(sage.id, { error: `The first turn did not start: ${errorText(cause)}` }).catch(() => {}),
     );
     return sage.id;
