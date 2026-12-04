@@ -68,7 +68,8 @@ with Envoy creation.
   threads and PRs. Use returned ids.
 - `bb sages envoy tell <id> <message>` brings a message into an Envoy's chat as a
   new turn: how a sage answers its report. Message a lane's thread directly only
-  when the user asks to steer that lane.
+  when the user asks to steer that lane. Inside a lane, use the `envoy_tell` tool
+  instead to message and wake its Envoy.
 - `bb sages envoy create --project <project-id> --task <directive>` starts the
   Envoy's chat; `--project` is the default project for its lanes. Optional: `--name`, `--issue` (full https issue URL),
   `--request-id` (reuse for deduplication).

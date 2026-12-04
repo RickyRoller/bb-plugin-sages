@@ -162,7 +162,9 @@ with `sage_handoff` and the lane's name. The specialist then runs under that lan
 
 **Lanes.** An ordinary BB agent runs each lane, and it hands work to
 specialists when their role fits. A lane opens PRs as drafts and attaches them with `envoy_attach_pr` (or
-you attach them in the details dialog). The lane owns each PR to the end.
+you attach them in the details dialog). The lane owns each PR to the end. A
+lane messages its Envoy with `envoy_tell`, which starts a chat turn even when
+you started the lane's turn, so the Envoy acts on it.
 
 Envoys started before lanes existed are one thread each and keep working as
 before.

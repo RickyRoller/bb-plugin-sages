@@ -1073,7 +1073,7 @@ test("an Envoy with a chat opens lanes; each lane owns its worktree, PR watcher 
         pluginMetadata: { envoyId: envoy.id, laneId: lane.id },
       }),
     );
-    assert.deepEqual(config.tools, ["envoy_attach_pr"]);
+    assert.deepEqual(config.tools, ["envoy_attach_pr", "envoy_tell"]);
     assert.match(String(config.instructions), /lane "Settings page UI"/);
     const got = await s.harness.behavior.callRpc("envoys_get", { threadId: "thread-1" }) as any;
     assert.equal(got.id, envoy.id);
@@ -1203,6 +1203,65 @@ test("a broken lane is retried once, then replaced: the new lane takes its PRs a
     await settle();
     assert.notEqual(s.threads.get("thread-1")!.archivedAt ?? null, null);
     assert.match(s.chatLog.delivered.at(-1)!.report, /^\[lane Toast fix\] report \(thread thread-2\)/);
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("a lane tells its Envoy's chat with envoy_tell, waking it, even on a user's turn", async () => {
+  const s = await setup({ chat: true });
+  try {
+    const envoy = await s.create();
+    await s.harness.behavior.callAgentTool(
+      "envoy_open_lane",
+      { project: "Example", name: "Toast fix", task: "Fix the toast" },
+      { threadId: `turn:${envoy.id}` },
+    );
+    const lane = ((await s.harness.behavior.callRpc("envoys_list", null)) as any).envoys[0].lanes[0];
+    // Only the lane's own thread gets the tool; the chat and other threads don't.
+    const toolsOf = (id: string, metadata: { envoyId?: string; laneId?: string }): readonly string[] =>
+      s.helpers.configure(makePluginAgentConfigurationContext({ thread: { id }, pluginMetadata: metadata })).tools;
+    assert.ok(toolsOf("thread-1", { envoyId: envoy.id, laneId: lane.id }).includes("envoy_tell"));
+    assert.ok(!toolsOf("thread-9", { envoyId: envoy.id, laneId: lane.id }).includes("envoy_tell"));
+    assert.ok(!toolsOf(`turn:${envoy.id}`, {}).includes("envoy_tell"));
+
+    const tell = (threadId: string, message: string) =>
+      s.harness.behavior.callAgentTool("envoy_tell", { message }, { threadId });
+    assert.match(JSON.stringify(await tell("thread-x", "Hi")), /only available in a lane thread/);
+    assert.match(JSON.stringify(await tell(`turn:${envoy.id}`, "Hi")), /only available in a lane thread/);
+
+    // During a turn the user started, the message still starts a chat turn.
+    const hook = s.harness.inspection.registrations.hooks["message.dispatch"]!;
+    await hook(makeMessageDispatchHookContext({
+      thread: s.threads.get("thread-1")!,
+      initiator: "user",
+      attempt: "start-turn",
+      input: { text: "Tell the Envoy", blocks: [{ type: "text", text: "Tell the Envoy", mentions: [] }] },
+    } as any));
+    assert.match(String(await tell("thread-1", "PR #7 needs the API lane's schema")), /^Sent to the Envoy "/);
+    assert.deepEqual(s.chatLog.delivered.at(-1), {
+      chatId: `chat-${envoy.id}`,
+      notice: "Lane Toast fix messaged the Envoy",
+      report: "[lane Toast fix] message (thread thread-1):\nPR #7 needs the API lane's schema",
+      start: true,
+    });
+
+    // A parked or completed Envoy is resumed first; a cancelled one refuses.
+    for (const state of ["parked", "completed"] as const) {
+      await s.harness.behavior.callRpc("envoys_lifecycle", { id: envoy.id, lifecycle: state });
+      const before = s.chatLog.delivered.length;
+      assert.match(String(await tell("thread-1", `After ${state}`)), /^Sent to the Envoy/);
+      const after = (await s.harness.behavior.callRpc("envoys_list", null)) as any;
+      assert.equal(after.envoys[0].lifecycle, "active");
+      assert.equal(s.chatLog.delivered.at(-1)!.report, `[lane Toast fix] message (thread thread-1):\nAfter ${state}`);
+      assert.ok(s.chatLog.delivered.length > before);
+    }
+    await s.harness.behavior.callRpc("envoys_lifecycle", { id: envoy.id, lifecycle: "cancelled" });
+    const before = s.chatLog.delivered.length;
+    const refused = await tell("thread-1", "Still there?");
+    assert.match(JSON.stringify(refused), /This Envoy is cancelled/);
+    assert.match(JSON.stringify(refused), /"isError":true/);
+    assert.equal(s.chatLog.delivered.length, before);
   } finally {
     await s.harness.lifecycle.dispose();
   }

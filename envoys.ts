@@ -27,6 +27,7 @@ const PR_TOOL = "envoy_attach_pr";
 export const REPORT_TOOL = "envoy_report";
 export const LANE_TOOL = "envoy_open_lane";
 export const LANE_MESSAGE_TOOL = "envoy_message_lane";
+export const TELL_ENVOY_TOOL = "envoy_tell";
 /** Heads every message an Envoy's chat sends a lane, so it isn't the user's. */
 export const LANE_MARKER = "[From the Envoy]";
 /** Whether a message is the Envoy chat's: the marker heads one of its lines. */
@@ -1411,6 +1412,40 @@ export async function registerEnvoys(
       }
     },
   });
+  bb.agents.registerTool({
+    name: TELL_ENVOY_TOOL,
+    description:
+      "Send a message to this lane's Envoy chat and start a turn so the Envoy acts on it. Use when the user asks you to tell the Envoy something or when a user-driven turn produces an update, handoff, or follow-up the Envoy needs to act on (turns the user started are otherwise only logged passively).",
+    presentation: { label: { pending: "Messaging Envoy", completed: "Messaged Envoy" } },
+    parameters: z.object({
+      message: z
+        .string()
+        .trim()
+        .min(1)
+        .max(30_000)
+        .describe("What to tell the Envoy; include concrete context, links, or next steps it should act on"),
+    }),
+    execute: async ({ message }, { threadId }) => {
+      try {
+        const found = laneOf(threadId);
+        if (!found?.envoy.chatId || !chat)
+          throw new Error("This tool is only available in a lane thread of an Envoy with a chat");
+        const { lane } = found;
+        if (found.envoy.lifecycle === "cancelled") throw new Error("This Envoy is cancelled");
+        if (found.envoy.lifecycle !== "active") await lifecycle(found.envoy.id, "active", true);
+        const envoy = get(found.envoy.id);
+        chat.deliver(
+          envoy.chatId!,
+          `Lane ${lane.name} messaged the Envoy`,
+          `[lane ${lane.name}] message (thread ${threadId}):\n${message}`,
+          true,
+        );
+        return `Sent to the Envoy "${envoy.name}". It will act on it in its chat; don't wait for a reply.`;
+      } catch (error) {
+        return { content: [{ type: "text" as const, text: errorText(error) }], isError: true };
+      }
+    },
+  });
   // Startup recovery and checking are dormant until actual records need work.
   bb.background.service("envoy-recovery", {
     async start(signal) {
@@ -1655,7 +1690,7 @@ export async function registerEnvoys(
       const lane = envoy?.lanes.find((each) => each.id === context.pluginMetadata.laneId);
       if (envoy && lane)
         return lane.threadId === null || lane.threadId === context.thread.id
-          ? { tools: [PR_TOOL], skills: [], instructions: instructionsFor(lastConfig, envoy, lane) }
+          ? { tools: envoy.chatId ? [PR_TOOL, TELL_ENVOY_TOOL] : [PR_TOOL], skills: [], instructions: instructionsFor(lastConfig, envoy, lane) }
           : { tools: [], skills: [] };
       return envoy && !envoy.chatId &&
         (envoy.threadId === null || envoy.threadId === context.thread.id)
