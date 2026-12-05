@@ -23,6 +23,10 @@
   },
   "include": [
     "server.ts",
+    "briefing-contract.ts",
+    "briefings.ts",
+    "briefing-card.tsx",
+    "briefings.test.ts",
     "envoys.ts",
     "harness.ts",
     "harness.test.ts",

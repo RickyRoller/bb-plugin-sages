@@ -1,0 +1,230 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { JSDOM } from "jsdom";
+
+const dom = new JSDOM("<!doctype html><html><body></body></html>", {
+  url: "http://localhost",
+  pretendToBeVisual: true,
+});
+for (const name of [
+  "window",
+  "document",
+  "navigator",
+  "HTMLElement",
+  "Element",
+  "Node",
+  "NodeFilter",
+  "MutationObserver",
+  "CustomEvent",
+  "Event",
+  "MouseEvent",
+  "DocumentFragment",
+  "HTMLInputElement",
+]) {
+  Object.defineProperty(globalThis, name, {
+    configurable: true,
+    value: dom.window[name],
+  });
+}
+globalThis.getComputedStyle = dom.window.getComputedStyle.bind(dom.window);
+globalThis.requestAnimationFrame = dom.window.requestAnimationFrame.bind(
+  dom.window,
+);
+globalThis.cancelAnimationFrame = dom.window.cancelAnimationFrame.bind(
+  dom.window,
+);
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+const React = await import("react");
+const { fireEvent } = await import("@testing-library/react");
+const { loadPluginApp, renderSlot } =
+  await import("@get-bb/plugin-sdk/testing/app");
+const { definePluginApp } = await import("@get-bb/plugin-sdk/app");
+const { BriefingCard } = await import("./briefing-card.tsx");
+
+const sampleBriefing = {
+  id: "bf_12345678",
+  sageId: "sage-1",
+  anchorI: 1,
+  updatedI: 4,
+  updateCount: 3,
+  rolledMessageIds: [1, 2, 3],
+  data: {
+    title: "Trade notes rollout",
+    status: "needs_input",
+    summary: "Two lanes done, one blocked on copy review.",
+    needsYou: [
+      "Approve toast copy for empty note state?",
+      "Ship backend PR before mobile?",
+    ],
+    items: [
+      {
+        name: "wallet",
+        status: "done",
+        summary: "UI + tests green",
+        threadId: "thr_wallet1",
+        url: "https://github.com/phantom/wallet/pull/41800",
+        links: [],
+      },
+      {
+        name: "backend",
+        status: "blocked",
+        summary: "Waiting on rollout flag decision",
+        threadId: "thr_backend1",
+        links: [
+          { label: "briefings.ts", path: "/Users/ricky/Development/personal/bb-plugin-sages/briefings.ts" },
+          {
+            label: "/Users/ricky/Development/personal/bb-plugin-sages/server.ts",
+            path: "/Users/ricky/Development/personal/bb-plugin-sages/server.ts",
+          },
+        ],
+      },
+    ],
+    changes: [
+      "Added briefings SQLite table and sage_briefing tool",
+      "Tracked lastSeenI read watermark",
+    ],
+    checks: [
+      { name: "typecheck", status: "pass", detail: "tsc --noEmit exited 0" },
+      { name: "tests", status: "pass", detail: "68/68 passed" },
+      { name: "live UI", status: "skipped", detail: "Awaiting user OK to reload" },
+    ],
+  },
+  createdAt: "2026-12-04T10:00:00.000Z",
+  updatedAt: "2026-12-04T10:15:00.000Z",
+};
+
+const sampleRolled = [
+  {
+    i: 1,
+    kind: "work",
+    text: "[lane wallet] report (thread thr_wallet1): done",
+    date: "2026-12-04T10:01:00.000Z",
+  },
+  {
+    i: 2,
+    kind: "sage",
+    text: "Wallet lane done, waiting on backend.",
+    date: "2026-12-04T10:01:05.000Z",
+  },
+  {
+    i: 3,
+    kind: "work",
+    text: "[lane backend] report (thread thr_backend1): needs decision",
+    date: "2026-12-04T10:10:00.000Z",
+  },
+];
+
+function makeTestApp(props) {
+  return loadPluginApp(
+    definePluginApp((app) => {
+      app.slots.experimental_appOverlay({
+        id: "briefing-test",
+        component: () => React.createElement(BriefingCard, props),
+      });
+    }),
+  );
+}
+
+test("BriefingCard renders sections, toggles details/history, and navigates threads", async () => {
+  const app = await makeTestApp({
+    briefing: sampleBriefing,
+    rolledMessages: sampleRolled,
+    threadLabels: new Map([["thr_wallet1", "Wallet lane"]]),
+    renderInline: (text) => React.createElement("span", null, text),
+    renderRolledMessage: (msg) =>
+      React.createElement("div", { "data-rolled-i": msg.i }, msg.text),
+  });
+
+  const slot = renderSlot(app.appOverlays[0], {});
+
+  try {
+    const text = slot.container.textContent ?? "";
+    assert.match(text, /Trade notes rollout/);
+    assert.match(text, /Needs input/);
+    assert.match(text, /1\/2 \(50%\)/);
+    assert.match(text, /Approve toast copy for empty note state\?/);
+    assert.match(text, /PR #41800/);
+    assert.match(text, /Updated from 2 reports/);
+    const pathChips = Array.from(slot.container.querySelectorAll("code[title]"));
+    assert.deepEqual(
+      pathChips.map((el) => [el.textContent, el.getAttribute("title")]),
+      [
+        ["briefings.ts", "/Users/ricky/Development/personal/bb-plugin-sages/briefings.ts"],
+        ["server.ts", "/Users/ricky/Development/personal/bb-plugin-sages/server.ts"],
+      ],
+    );
+
+    // Details stay collapsed until the toggle is clicked.
+    assert.doesNotMatch(text, /tsc --noEmit exited 0/);
+    const detailsButton = Array.from(slot.container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("Details"),
+    );
+    assert.ok(detailsButton, "Details toggle button should exist");
+    fireEvent.click(detailsButton);
+    assert.match(slot.container.textContent ?? "", /tsc --noEmit exited 0/);
+
+    // Rolled history is collapsed by default and expands on click.
+    assert.equal(slot.container.querySelector("[data-rolled-i]"), null);
+    const historyButton = Array.from(slot.container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("Show history (3)"),
+    );
+    assert.ok(historyButton, "Show history button should exist");
+    fireEvent.click(historyButton);
+    assert.equal(slot.container.querySelectorAll("[data-rolled-i]").length, 3);
+
+    // Thread link chip uses resolved label and navigates on click.
+    const threadButton = Array.from(slot.container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("Wallet lane"),
+    );
+    assert.ok(threadButton, "Wallet lane button should exist");
+    fireEvent.click(threadButton);
+    assert.deepEqual(slot.inspection.navigateCalls.at(-1), {
+      method: "toThread",
+      threadId: "thr_wallet1",
+    });
+  } finally {
+    slot.unmount();
+  }
+});
+
+test("BriefingCard omits optional sections cleanly for a minimal single-turn report", async () => {
+  const minimal = {
+    id: "bf_minimal1",
+    sageId: "sage-1",
+    anchorI: 5,
+    updatedI: 5,
+    updateCount: 1,
+    rolledMessageIds: [],
+    data: {
+      title: "Quick fix applied",
+      status: "ready",
+      needsYou: [],
+      items: [],
+      changes: ["Fixed null check in parser"],
+      checks: [{ name: "tests", status: "pass" }],
+    },
+    createdAt: "2026-12-04T11:00:00.000Z",
+    updatedAt: "2026-12-04T11:00:00.000Z",
+  };
+  const app = await makeTestApp({
+    briefing: minimal,
+    rolledMessages: [],
+    renderInline: (text) => React.createElement("span", null, text),
+    renderRolledMessage: (msg) => React.createElement("div", null, msg.text),
+  });
+
+  const slot = renderSlot(app.appOverlays[0], {});
+  try {
+    const text = slot.container.textContent ?? "";
+    assert.match(text, /Quick fix applied/);
+    assert.match(text, /Fixed null check in parser/);
+    assert.equal(slot.container.querySelector('[role="progressbar"]'), null);
+    assert.doesNotMatch(text, /Needs you/);
+    assert.doesNotMatch(text, /Workstreams/);
+    assert.doesNotMatch(text, /Show history/);
+    assert.doesNotMatch(text, /Details/);
+  } finally {
+    slot.unmount();
+  }
+});

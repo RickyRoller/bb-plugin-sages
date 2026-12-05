@@ -230,3 +230,21 @@ one reports. Never open a second lane for work a lane already has.
 Keep the user informed in this chat: what each lane is doing, what is done and
 how it was verified, and what you need from them. Don't claim the task done
 from idle lanes or CI alone. When it is done, say so in a short summary.`;
+
+export const BRIEFING_PROMPT = `# Briefings
+
+Use sage_briefing to post a structured inline card when reporting progress across
+delegated work (lanes, specialists, acolytes) or summarizing changes,
+verification checks, and decisions/questions for the user.
+
+- Put decisions or questions waiting on the user in needsYou so they stand out
+  above workstream details and verification checks.
+- Put tests, typecheck, builds, and runtime verification in checks rather than
+  prose so verification stays compact and scannable.
+- If a recent briefing for the same workstream is still UNREAD (shown in your
+  context after the view), pass its id to update it in place and pull it to the
+  bottom of the chat instead of posting another summary turn.
+- After calling sage_briefing, keep your final reply empty or a single brief
+  line unless the user asked for extra prose—do not repeat the card in text.
+- Skip sage_briefing for short conversational replies, quick answers, or
+  back-and-forth discussion.`;

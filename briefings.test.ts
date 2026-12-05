@@ -1,0 +1,285 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import Database from "better-sqlite3";
+import { Chat, MIGRATIONS } from "./optchat.ts";
+import {
+  briefingToolInputSchema,
+  foldTranscript,
+  resolveProgress,
+  type TranscriptMessage,
+} from "./briefing-contract.ts";
+import { BRIEFING_MIGRATIONS, BriefingStore } from "./briefings.ts";
+
+function setupDb() {
+  const db = new Database(":memory:");
+  for (const statement of [...MIGRATIONS, ...BRIEFING_MIGRATIONS]) {
+    db.exec(statement);
+  }
+  const chat = new Chat(db, "sage-1", async () => "summary");
+  const store = new BriefingStore(db);
+  return { db, chat, store };
+}
+
+test("create and update briefing pulls updatedI forward and rolls prior work/sage messages", () => {
+  const { chat, store } = setupDb();
+  try {
+    const [m0] = chat.append("user", "Run all three lanes");
+    const [m1] = chat.append("work", "[lane wallet] report (thread thr_w1): done");
+    const [m2] = chat.append("sage", "Wallet lane finished.");
+    const first = store.upsert({
+      sageId: "sage-1",
+      input: briefingToolInputSchema.parse({
+        title: "Trade notes rollout",
+        status: "working",
+        items: [
+          { name: "wallet", status: "done", summary: "PR #101 ready", threadId: "thr_w1" },
+          { name: "backend", status: "working", summary: "Writing tests", threadId: "thr_b1" },
+        ],
+      }),
+      turnStart: m1!,
+      messageCount: chat.stats().messages,
+      now: "2026-12-04T10:00:00.000Z",
+    });
+
+    assert.equal(first.created, true);
+    assert.equal(first.briefing.anchorI, m1);
+    assert.equal(first.briefing.updatedI, m2);
+    assert.equal(first.briefing.updateCount, 1);
+    assert.deepEqual(first.briefing.rolledMessageIds, []);
+
+    const [m3] = chat.append("work", "[lane backend] report (thread thr_b1): done");
+    const [m4] = chat.append("sage", "Updated card.");
+    const updated = store.upsert({
+      sageId: "sage-1",
+      input: briefingToolInputSchema.parse({
+        id: first.briefing.id,
+        title: "Trade notes rollout",
+        status: "ready",
+        items: [
+          { name: "wallet", status: "done", summary: "PR #101 ready", threadId: "thr_w1" },
+          { name: "backend", status: "done", summary: "PR #202 ready", threadId: "thr_b1" },
+        ],
+        checks: [
+          { name: "typecheck", status: "pass" },
+          { name: "tests", status: "pass", detail: "64/64 green" },
+        ],
+      }),
+      turnStart: m3!,
+      messageCount: chat.stats().messages,
+      now: "2026-12-04T10:05:00.000Z",
+    });
+
+    assert.equal(updated.created, false);
+    assert.equal(updated.briefing.id, first.briefing.id);
+    assert.equal(updated.briefing.anchorI, m1);
+    assert.equal(updated.briefing.updatedI, m4);
+    assert.equal(updated.briefing.updateCount, 2);
+    // Rolls prior work reports (m1, m3) and prior sage turn (m2), keeps user m0 and current turn's sage m4.
+    assert.deepEqual(updated.briefing.rolledMessageIds, [m1, m2, m3]);
+    assert.ok(!updated.briefing.rolledMessageIds.includes(m0!));
+    assert.ok(!updated.briefing.rolledMessageIds.includes(m4!));
+
+    const withHistory = store.listWithHistory("sage-1");
+    assert.equal(withHistory.length, 1);
+    assert.deepEqual(
+      withHistory[0]!.rolledMessages.map((msg) => msg.i),
+      [m1, m2, m3],
+    );
+  } finally {
+    chat.dispose();
+  }
+});
+
+test("advanceTo bumps updatedI monotonically and never moves backward", () => {
+  const { chat, store } = setupDb();
+  try {
+    chat.append("user", "Status?");
+    const { briefing } = store.upsert({
+      sageId: "sage-1",
+      input: briefingToolInputSchema.parse({
+        title: "Single-turn report",
+        status: "ready",
+        changes: ["Added briefings table"],
+      }),
+      turnStart: 0,
+      messageCount: chat.stats().messages,
+    });
+    assert.equal(briefing.updatedI, 0);
+
+    store.advanceTo("sage-1", briefing.id, 3);
+    assert.equal(store.get("sage-1", briefing.id)?.updatedI, 3);
+
+    store.advanceTo("sage-1", briefing.id, 1);
+    assert.equal(store.get("sage-1", briefing.id)?.updatedI, 3);
+  } finally {
+    chat.dispose();
+  }
+});
+
+test("updating an unknown briefing id throws a helpful error listing recent ids", () => {
+  const { chat, store } = setupDb();
+  try {
+    chat.append("user", "Start");
+    const { briefing } = store.upsert({
+      sageId: "sage-1",
+      input: briefingToolInputSchema.parse({
+        title: "Existing",
+        status: "working",
+      }),
+      turnStart: 0,
+      messageCount: chat.stats().messages,
+    });
+
+    assert.throws(
+      () =>
+        store.upsert({
+          sageId: "sage-1",
+          input: briefingToolInputSchema.parse({
+            id: "bf_missing",
+            title: "Oops",
+            status: "working",
+          }),
+          turnStart: 0,
+          messageCount: chat.stats().messages,
+        }),
+      new RegExp(briefing.id),
+    );
+  } finally {
+    chat.dispose();
+  }
+});
+
+test("turnContext reports read watermark and flags unread vs read briefings", () => {
+  const { chat, store } = setupDb();
+  try {
+    chat.append("user", "Kick off");
+    chat.append("work", "[lane a] report (thread thr_a): done");
+    const { briefing } = store.upsert({
+      sageId: "sage-1",
+      input: briefingToolInputSchema.parse({
+        title: "Rollout tracker",
+        status: "working",
+      }),
+      turnStart: 1,
+      messageCount: chat.stats().messages,
+    });
+
+    const unreadCtx = store.turnContext("sage-1", 0, chat.stats().messages);
+    assert.ok(unreadCtx !== null);
+    assert.match(unreadCtx, /last read through message 0 \(1 unread update since\)/);
+    assert.match(unreadCtx, new RegExp(`${briefing.id}.*UNREAD`));
+
+    const readCtx = store.turnContext("sage-1", 1, chat.stats().messages);
+    assert.ok(readCtx !== null);
+    assert.match(readCtx, /read up to message 1/);
+    assert.match(readCtx, new RegExp(`${briefing.id}.*, read\\)`));
+    assert.doesNotMatch(readCtx, /UNREAD/);
+  } finally {
+    chat.dispose();
+  }
+});
+
+test("foldTranscript hides rolled work/sage messages and preserves user messages", () => {
+  const messages: TranscriptMessage[] = [
+    { i: 0, kind: "user", text: "Kick off", date: "2026-12-04T10:00:00Z" },
+    { i: 1, kind: "work", text: "[lane a] report (thread thr_a): done", date: "2026-12-04T10:01:00Z" },
+    { i: 2, kind: "sage", text: "Lane A finished.", date: "2026-12-04T10:01:05Z" },
+    { i: 3, kind: "work", text: "[lane b] report (thread thr_b): done", date: "2026-12-04T10:02:00Z" },
+    { i: 4, kind: "sage", text: "All lanes ready.", date: "2026-12-04T10:02:05Z" },
+  ];
+
+  const briefing = {
+    id: "bf_abc",
+    sageId: "sage-1",
+    anchorI: 1,
+    updatedI: 4,
+    updateCount: 2,
+    rolledMessageIds: [0, 1, 2, 3], // Even if 0 (user) were listed, user stays inline.
+    data: briefingToolInputSchema.parse({
+      title: "Multi-lane summary",
+      status: "ready",
+      items: [
+        { name: "lane a", status: "done" },
+        { name: "lane b", status: "done" },
+      ],
+    }),
+    createdAt: "2026-12-04T10:01:05Z",
+    updatedAt: "2026-12-04T10:02:05Z",
+  };
+
+  const entries = foldTranscript(messages, [briefing]);
+  assert.deepEqual(
+    entries.map((entry) =>
+      entry.kind === "message" ? `msg:${entry.message.i}` : `bf:${entry.briefing.id}`,
+    ),
+    ["msg:0", "msg:4", "bf:bf_abc"],
+  );
+
+  const cardEntry = entries[2];
+  assert.equal(cardEntry?.kind, "briefing");
+  if (cardEntry?.kind === "briefing") {
+    assert.deepEqual(
+      cardEntry.rolledMessages.map((msg) => msg.i),
+      [1, 2, 3],
+    );
+  }
+});
+
+test("resolveProgress prefers explicit progress and falls back to items", () => {
+  const fromItems = resolveProgress(
+    briefingToolInputSchema.parse({
+      title: "Lanes",
+      status: "working",
+      items: [
+        { name: "a", status: "done" },
+        { name: "b", status: "working" },
+        { name: "c", status: "done" },
+      ],
+    }),
+  );
+  assert.deepEqual(fromItems, { done: 2, total: 3, percent: 67, label: null });
+
+  const explicit = resolveProgress(
+    briefingToolInputSchema.parse({
+      title: "Migration",
+      status: "working",
+      progress: { done: 4, total: 5, label: "shards" },
+      items: [{ name: "a", status: "working" }],
+    }),
+  );
+  assert.deepEqual(explicit, { done: 4, total: 5, percent: 80, label: "shards" });
+
+  const none = resolveProgress(
+    briefingToolInputSchema.parse({
+      title: "Single change",
+      status: "ready",
+      changes: ["Updated README"],
+    }),
+  );
+  assert.equal(none, null);
+});
+
+test("deleteForSage clears only that sage's briefings", () => {
+  const { chat, store } = setupDb();
+  try {
+    chat.append("user", "hi");
+    store.upsert({
+      sageId: "sage-1",
+      input: briefingToolInputSchema.parse({ title: "One", status: "ready" }),
+      turnStart: 0,
+      messageCount: 1,
+    });
+    store.upsert({
+      sageId: "sage-2",
+      input: briefingToolInputSchema.parse({ title: "Two", status: "ready" }),
+      turnStart: 0,
+      messageCount: 1,
+    });
+
+    store.deleteForSage("sage-1");
+    assert.equal(store.list("sage-1").length, 0);
+    assert.equal(store.list("sage-2").length, 1);
+  } finally {
+    chat.dispose();
+  }
+});

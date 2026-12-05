@@ -13,6 +13,11 @@ import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { Chat, MIGRATIONS, type Kind, type Summarize } from "./optchat";
 import {
+  briefingToolInputSchema,
+  briefingWithHistorySchema,
+} from "./briefing-contract.ts";
+import { BRIEFING_MIGRATIONS, BriefingStore } from "./briefings.ts";
+import {
   ENVOY_USAGE,
   LANE_MESSAGE_TOOL,
   LANE_TOOL,
@@ -30,6 +35,7 @@ import {
   HANDOFF_PROMPT,
   ACOLYTE_PROMPT,
   ACOLYTE_SUMMARY_PROMPT,
+  BRIEFING_PROMPT,
   ENVOY_PROMPT,
   TURN_PROMPT,
 } from "./prompts";
@@ -55,6 +61,8 @@ const sageSchema = z.object({
   error: z.string().nullable().default(null),
   /** Whether a turn ended since the user last had the sage open. */
   unread: z.boolean().default(false),
+  /** Highest chat message index seen by the user; null before first tracked view. */
+  lastSeenI: z.number().int().min(0).nullable().default(null),
   /** The latest turn's selections, to seed the next composer. */
   defaults: z.record(z.string(), z.unknown()).nullable().default(null),
   /**
@@ -243,6 +251,11 @@ export const rpcContract = defineRpcContract({
       ),
     }),
   },
+  /** The sage's structured briefings, ordered by latest transcript position. */
+  sages_briefings: {
+    input: z.object({ id: z.string() }),
+    output: z.object({ briefings: z.array(briefingWithHistorySchema) }),
+  },
   /** Opens an acolyte of a sage from the UI, empty, for the user to start. */
   sages_open_acolyte: {
     input: z.object({ id: z.string(), name: nameInput, focus: topicInput }),
@@ -281,6 +294,7 @@ const HANDOFF_TOOL = "sage_handoff";
 const ACOLYTE_TOOL = "sage_acolyte";
 const MESSAGE_TOOL = "sage_message_acolyte";
 const ENVOY_TOOL = "sage_envoy";
+const BRIEFING_TOOL = "sage_briefing";
 
 /** A specialist, as the Specialists plugin lists it. */
 const specialistSchema = z.looseObject({
@@ -429,7 +443,10 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   const db = bb.storage.database();
-  bb.storage.migrate(db, MIGRATIONS);
+  bb.storage.migrate(db, [...MIGRATIONS, ...BRIEFING_MIGRATIONS]);
+  const briefings = new BriefingStore(db);
+  /** Briefing ids emitted during an active turn, to advance updatedI when the turn logs its end. */
+  const turnBriefings = new Map<string, string[]>();
   const list = (value: string) =>
     value
       .split(",")
@@ -883,10 +900,19 @@ export default async function plugin(bb: BbPluginApi) {
     if (threadId !== null) bb.sdk.threads.archive({ threadId }).catch(() => {});
     chatOf(id).destroy();
     chats.delete(id);
+    briefings.deleteForSage(id);
+    turnBriefings.delete(id);
     await bb.storage.kv.delete(`cursor:${id}`);
     await writeSages(sages.filter((sage) => sage.id !== id));
     nudgeSidebar(bb);
     return true;
+  }
+
+  function advanceTurnBriefings(sageId: string, lastId: number | undefined): void {
+    if (lastId === undefined) return;
+    for (const briefingId of turnBriefings.get(sageId) ?? []) {
+      briefings.advanceTo(sageId, briefingId, lastId);
+    }
   }
 
   /** Request ids of the user's messages, sent or being sent. */
@@ -947,7 +973,8 @@ export default async function plugin(bb: BbPluginApi) {
             else chat.append(report.kind, report.text, date);
           }
         } else if (item.type === "agentMessage") {
-          chat.append("sage", String(item.text ?? ""), date);
+          const ids = chat.append("sage", String(item.text ?? ""), date);
+          advanceTurnBriefings(sageId, ids[ids.length - 1]);
         } else if (item.type !== "reasoning") {
           // Thoughts are shown but never logged.
           const { tool, echo } = toolTexts(item);
@@ -959,6 +986,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (events.length < EVENT_PAGE) break;
     }
     await bb.storage.kv.set(`cursor:${sageId}`, cursor);
+    if (!running) turnBriefings.delete(sageId);
     if (running !== sage.running) await updateSage(sageId, { running });
   }
 
@@ -988,6 +1016,13 @@ export default async function plugin(bb: BbPluginApi) {
           mode: "auto",
           input: request.input,
         } as unknown as Parameters<typeof bb.sdk.threads.send>[0]);
+        const total = chatOf(sageId).stats().messages;
+        if (total > 0) {
+          const latestSeen = Math.max(sage.lastSeenI ?? -1, total - 1);
+          if (sage.unread || latestSeen !== sage.lastSeenI) {
+            return updateSage(sageId, { unread: false, lastSeenI: latestSeen });
+          }
+        }
         return sage;
       }
       if (sage.running) {
@@ -1026,6 +1061,8 @@ export default async function plugin(bb: BbPluginApi) {
       from?.kind ?? "user",
       from?.log ?? inputText(request.input),
     );
+    const isUserSend = from === undefined;
+    const seenIndex = Math.max(sage.lastSeenI ?? -1, chat.stats().messages - 1);
     await bb.storage.kv.set(`cursor:${sageId}`, {
       threadId: thread.id,
       seq: 0,
@@ -1041,6 +1078,12 @@ export default async function plugin(bb: BbPluginApi) {
       error: null,
       unsent: null,
       defaults: selection,
+      ...(isUserSend
+        ? {
+            unread: false,
+            lastSeenI: seenIndex >= 0 ? seenIndex : null,
+          }
+        : {}),
     });
   }
 
@@ -1050,7 +1093,19 @@ export default async function plugin(bb: BbPluginApi) {
    */
   async function turnContext(sage: Sage, view: string): Promise<string[]> {
     const date = `Date: ${new Date().toString()}`;
-    if (sage.envoyId !== null) return [view, [date, ...(await envoyState(sage.envoyId))].join("\n\n")];
+    const briefingState = briefings.turnContext(
+      sage.id,
+      sage.lastSeenI,
+      chatOf(sage.id).stats().messages,
+    );
+    if (sage.envoyId !== null) {
+      return [
+        view,
+        [date, ...(await envoyState(sage.envoyId)), briefingState]
+          .filter((part): part is string => part !== null)
+          .join("\n\n"),
+      ];
+    }
     const specialists = specialistsText(await listSpecialists());
     if (sage.parentId === null) {
       const open = sages.filter(
@@ -1082,8 +1137,8 @@ export default async function plugin(bb: BbPluginApi) {
             ].join("\n");
       return [
         view,
-        [date, acolytes, openRounds, specialists]
-          .filter((part) => part !== null)
+        [date, acolytes, openRounds, briefingState, specialists]
+          .filter((part): part is string => part !== null)
           .join("\n\n"),
       ];
     }
@@ -1100,7 +1155,9 @@ export default async function plugin(bb: BbPluginApi) {
     return [
       mainView(chatOf(parent.id).render()),
       view,
-      [date, acolyte, specialists].join("\n\n"),
+      [date, acolyte, briefingState, specialists]
+        .filter((part): part is string => part !== null)
+        .join("\n\n"),
     ];
   }
 
@@ -1806,7 +1863,18 @@ export default async function plugin(bb: BbPluginApi) {
     },
     sages_reorder: async ({ ids }) => ({ ids: await reorderSages(ids) }),
     sages_seen: async ({ id }) => {
-      if (findSage(id).unread) await updateSage(id, { unread: false });
+      const sage = findSage(id);
+      const total = chatOf(id).stats().messages;
+      const latestI = total > 0 ? total - 1 : null;
+      const nextSeenI =
+        latestI === null
+          ? sage.lastSeenI
+          : sage.lastSeenI === null
+            ? latestI
+            : Math.max(sage.lastSeenI, latestI);
+      if (sage.unread || nextSeenI !== sage.lastSeenI) {
+        await updateSage(id, { unread: false, lastSeenI: nextSeenI });
+      }
       return { ok: true as const };
     },
     sages_stop: async ({ id }) => {
@@ -1818,6 +1886,10 @@ export default async function plugin(bb: BbPluginApi) {
     sages_history: ({ id, before, limit }) => {
       findSage(id);
       return { messages: chatOf(id).history(before, limit) };
+    },
+    sages_briefings: ({ id }) => {
+      findSage(id);
+      return { briefings: briefings.listWithHistory(id) };
     },
     sages_open_acolyte: ({ id, name, focus }) =>
       serial(id, () => openAcolyte(id, name, focus, null)),
@@ -2209,6 +2281,39 @@ export default async function plugin(bb: BbPluginApi) {
         ].join("\n");
       }),
   });
+  bb.agents.registerTool({
+    name: BRIEFING_TOOL,
+    description:
+      "Create or update a structured inline Briefing card in this chat. Pass id to update an existing briefing in place and pull it to the bottom, rolling prior updates into its history.",
+    instructions: BRIEFING_PROMPT,
+    presentation: {
+      label: { pending: "Updating briefing", completed: "Updated briefing" },
+    },
+    parameters: briefingToolInputSchema,
+    execute: (input, { threadId }) =>
+      toolResult(async () => {
+        const sage = await sageOfTurn(threadId);
+        return serial(sage.id, async () => {
+          await drain(sage.id).catch(() => {});
+          const current = findSage(sage.id);
+          const { briefing, created } = briefings.upsert({
+            sageId: current.id,
+            input,
+            turnStart: current.turnStart,
+            messageCount: chatOf(current.id).stats().messages,
+          });
+          const activeIds = turnBriefings.get(current.id) ?? [];
+          if (!activeIds.includes(briefing.id)) {
+            activeIds.push(briefing.id);
+            turnBriefings.set(current.id, activeIds);
+          }
+          publish();
+          return created
+            ? `Briefing "${briefing.data.title}" (${briefing.id}) posted. Reuse id "${briefing.id}" to update this card in place.`
+            : `Briefing "${briefing.data.title}" (${briefing.id}) updated (update #${briefing.updateCount}, ${briefing.rolledMessageIds.length} prior messages rolled into history).`;
+        });
+      }),
+  });
   // A thread is a sage's turn when its metadata names a sage. The metadata
   // is writable by any client; all it unlocks is reading that sage's chat.
   bb.agents.configure((context) => {
@@ -2224,6 +2329,7 @@ export default async function plugin(bb: BbPluginApi) {
         tools: [
           ZOOM_TOOL,
           DATE_TOOL,
+          BRIEFING_TOOL,
           LANE_TOOL,
           LANE_MESSAGE_TOOL,
           HANDOFF_TOOL,
@@ -2240,8 +2346,16 @@ export default async function plugin(bb: BbPluginApi) {
       : {
           tools:
             sage.parentId === null
-              ? [ZOOM_TOOL, DATE_TOOL, HANDOFF_TOOL, ACOLYTE_TOOL, MESSAGE_TOOL, ENVOY_TOOL]
-              : [ZOOM_TOOL, DATE_TOOL, HANDOFF_TOOL, ENVOY_TOOL],
+              ? [
+                  ZOOM_TOOL,
+                  DATE_TOOL,
+                  BRIEFING_TOOL,
+                  HANDOFF_TOOL,
+                  ACOLYTE_TOOL,
+                  MESSAGE_TOOL,
+                  ENVOY_TOOL,
+                ]
+              : [ZOOM_TOOL, DATE_TOOL, BRIEFING_TOOL, HANDOFF_TOOL, ENVOY_TOOL],
           skills: [],
           instructions: sageInstructions(sage),
         };

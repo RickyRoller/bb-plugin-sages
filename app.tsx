@@ -40,6 +40,12 @@ import { Input } from "@/components/ui/input";
 import { EnvoyChatBar, EnvoyList, registerEnvoyApp } from "./envoys-app";
 import { registerSettingsApp } from "./settings-app";
 import { SelectionAddToChat } from "./selection-add-to-chat";
+import {
+  foldTranscript,
+  type BriefingWithHistory,
+  type TranscriptMessage,
+} from "./briefing-contract";
+import { BriefingCard } from "./briefing-card";
 
 const PANEL_PATH = "sages";
 
@@ -411,6 +417,26 @@ function useHistory(sageId: string, total: number) {
       .catch(() => {});
   };
   return { messages, more, loadEarlier };
+}
+
+/** The sage's structured briefings, refetched on chat growth and realtime changes. */
+function useBriefings(
+  sageId: string,
+  total: number,
+  onError: (cause: unknown) => void,
+): BriefingWithHistory[] {
+  const rpc = useRpc<typeof rpcContract>();
+  const [briefings, setBriefings] = useState<BriefingWithHistory[]>([]);
+  const refetch = useCallback(() => {
+    rpc
+      .call("sages_briefings", { id: sageId })
+      .then((result) => setBriefings(result.briefings), onError);
+  }, [rpc, sageId, onError]);
+  useEffect(() => {
+    refetch();
+  }, [refetch, total]);
+  useRealtime("sages-changed", refetch);
+  return briefings;
 }
 
 /** A specialist's report: one quiet line that opens the specialist's thread. */
@@ -923,16 +949,45 @@ const ThreadMentions =
   createContext<ReadonlyMap<string, Mention | null>>(mentionCache);
 
 /** The threads the messages mention, resolved once each per page load. */
-function useThreadMentions(messages: ChatMessage[]) {
+function collectMentionIds(
+  messages: readonly ChatMessage[],
+  briefings: readonly BriefingWithHistory[],
+): Set<string> {
+  const ids = new Set<string>();
+  const scanText = (text: string) => {
+    for (const [, , id] of text.matchAll(THREAD_MENTION)) {
+      if (id && !mentionCache.has(id)) ids.add(id);
+    }
+  };
+  for (const { text } of messages) scanText(text);
+  for (const briefing of briefings) {
+    const { data } = briefing;
+    if (data.summary) scanText(data.summary);
+    for (const question of data.needsYou) scanText(question);
+    for (const change of data.changes) scanText(change);
+    for (const item of data.items) {
+      if (item.threadId && !mentionCache.has(item.threadId)) {
+        ids.add(item.threadId);
+      }
+      if (item.summary) scanText(item.summary);
+      for (const { threadId } of item.links) {
+        if (threadId && !mentionCache.has(threadId)) ids.add(threadId);
+      }
+    }
+    for (const rolled of briefing.rolledMessages) scanText(rolled.text);
+  }
+  return ids;
+}
+
+/** The threads the messages and briefings mention, resolved once each per page load. */
+function useThreadMentions(
+  messages: ChatMessage[],
+  briefings: readonly BriefingWithHistory[] = [],
+) {
   const sdk = useSdk();
   const [resolved, setResolved] = useState(() => new Map(mentionCache));
   useEffect(() => {
-    const ids = new Set<string>();
-    for (const { text } of messages) {
-      for (const [, , id] of text.matchAll(THREAD_MENTION)) {
-        if (!mentionCache.has(id!)) ids.add(id!);
-      }
-    }
+    const ids = collectMentionIds(messages, briefings);
     if (ids.size === 0) return;
     let stale = false;
     sdk.threads.resolveMentions({ threadIds: [...ids] }).then(
@@ -948,7 +1003,7 @@ function useThreadMentions(messages: ChatMessage[]) {
     return () => {
       stale = true;
     };
-  }, [sdk, messages]);
+  }, [sdk, messages, briefings]);
   return resolved;
 }
 
@@ -973,19 +1028,72 @@ function ChatMarkdown({ content }: { content: string }) {
   return <Markdown content={linked} />;
 }
 
+function renderChatMessage(
+  message: TranscriptMessage,
+  acolytes: Map<string, Sage>,
+): ReactNode {
+  if (message.kind === "work") {
+    return <WorkLine key={message.i} text={message.text} />;
+  }
+  if (message.kind === "acolyte") {
+    return ACOLYTE_OPENING.test(message.text) ? (
+      <AcolyteOpening key={message.i} text={message.text} />
+    ) : (
+      <AcolyteMarker
+        key={message.i}
+        text={message.text}
+        acolytes={acolytes}
+      />
+    );
+  }
+  if (message.kind === "user") {
+    const userBubble =
+      "max-w-[85%] self-end whitespace-pre-wrap rounded-2xl bg-muted px-4 py-2 text-sm break-words";
+    return (
+      <div key={message.i} className={userBubble}>
+        {message.text}
+      </div>
+    );
+  }
+  return <ChatMarkdown key={message.i} content={message.text} />;
+}
+
+function threadLabelsFrom(
+  mentions: ReadonlyMap<string, Mention | null>,
+): Map<string, string> {
+  const labels = new Map<string, string>();
+  for (const [id, mention] of mentions) {
+    if (mention !== null) labels.set(id, mention.label);
+  }
+  return labels;
+}
+
 function Transcript({
   messages,
+  briefings = [],
+  hiddenMessageIds,
   more,
   onLoadEarlier,
   acolytes,
 }: {
   messages: ChatMessage[];
+  briefings?: readonly BriefingWithHistory[];
+  hiddenMessageIds?: ReadonlySet<number>;
   more: boolean;
   onLoadEarlier: () => void;
   acolytes: Map<string, Sage>;
 }) {
-  const mentions = useThreadMentions(messages);
-  if (messages.length === 0) return null;
+  const mentions = useThreadMentions(messages, briefings);
+  const visibleMessages =
+    hiddenMessageIds && hiddenMessageIds.size > 0
+      ? messages.filter(
+          (message) =>
+            message.kind === "user" || !hiddenMessageIds.has(message.i),
+        )
+      : messages;
+  const entries = foldTranscript(visibleMessages, briefings);
+  if (entries.length === 0) return null;
+  const threadLabels = threadLabelsFrom(mentions);
   return (
     <ThreadMentions.Provider value={mentions}>
       {/* Wide tables and code scroll sideways in place, as in bb's chats,
@@ -1001,30 +1109,52 @@ function Transcript({
             Load earlier messages
           </Button>
         ) : null}
-        {messages.map((message) =>
-          message.kind === "work" ? (
-            <WorkLine key={message.i} text={message.text} />
-          ) : message.kind === "acolyte" ? (
-            ACOLYTE_OPENING.test(message.text) ? (
-              <AcolyteOpening key={message.i} text={message.text} />
-            ) : (
-              <AcolyteMarker
-                key={message.i}
-                text={message.text}
-                acolytes={acolytes}
-              />
-            )
-          ) : message.kind === "user" ? (
-            <div
-              key={message.i}
-              className="max-w-[85%] self-end whitespace-pre-wrap rounded-2xl bg-muted px-4 py-2 text-sm break-words"
-            >
-              {message.text}
-            </div>
+        {entries.map((entry) =>
+          entry.kind === "message" ? (
+            renderChatMessage(entry.message, acolytes)
           ) : (
-            <ChatMarkdown key={message.i} content={message.text} />
+            <BriefingCard
+              key={`briefing:${entry.briefing.id}`}
+              briefing={entry.briefing}
+              rolledMessages={entry.rolledMessages}
+              threadLabels={threadLabels}
+              renderInline={(content) => <ChatMarkdown content={content} />}
+              renderRolledMessage={(message) =>
+                renderChatMessage(message, acolytes)
+              }
+            />
           ),
         )}
+      </div>
+    </ThreadMentions.Provider>
+  );
+}
+
+function TurnBriefings({
+  briefings,
+  acolytes,
+}: {
+  briefings: readonly BriefingWithHistory[];
+  acolytes: Map<string, Sage>;
+}) {
+  const mentions = useThreadMentions([], briefings);
+  if (briefings.length === 0) return null;
+  const threadLabels = threadLabelsFrom(mentions);
+  return (
+    <ThreadMentions.Provider value={mentions}>
+      <div className="flex min-w-0 flex-col gap-4 pt-3 break-words">
+        {briefings.map((briefing) => (
+          <BriefingCard
+            key={`live-briefing:${briefing.id}`}
+            briefing={briefing}
+            rolledMessages={briefing.rolledMessages}
+            threadLabels={threadLabels}
+            renderInline={(content) => <ChatMarkdown content={content} />}
+            renderRolledMessage={(message) =>
+              renderChatMessage(message, acolytes)
+            }
+          />
+        ))}
       </div>
     </ThreadMentions.Provider>
   );
@@ -1280,11 +1410,18 @@ function SageChat({ sageId }: { sageId: string }) {
       ? undefined
       : sages?.find((candidate) => candidate.id === sage.parentId);
   const asking = useAsking(sage?.running ? sage.threadId : null);
-  // The open chat is read: a turn that ends while it is on screen is too.
-  const unread = sage?.unread === true;
+  // The open chat is read: advance lastSeenI when idle and new messages exist.
+  const totalMessages = sage?.stats.messages ?? 0;
+  const latestI = totalMessages > 0 ? totalMessages - 1 : null;
+  const needsSeen =
+    sage !== undefined &&
+    !sage.running &&
+    (sage.unread ||
+      (latestI !== null &&
+        (sage.lastSeenI === null || sage.lastSeenI < latestI)));
   useEffect(() => {
-    if (unread) rpc.call("sages_seen", { id: sageId }).catch(report);
-  }, [unread, rpc, sageId, report]);
+    if (needsSeen) rpc.call("sages_seen", { id: sageId }).catch(report);
+  }, [needsSeen, latestI, rpc, sageId, report]);
   // An acolyte's way back is its lead; an Envoy's, the Envoys.
   const toList = () =>
     sage?.envoyId != null
@@ -1292,8 +1429,8 @@ function SageChat({ sageId }: { sageId: string }) {
       : sage?.parentId == null
         ? navigate.toPluginPanel(PANEL_PATH)
         : toSage(navigate, sage.parentId);
-  const history = useHistory(sageId, sage?.stats.messages ?? 0);
-  // The turn on screen, kept after it ends: swapping back to the logged chat
+  const history = useHistory(sageId, totalMessages);
+  const briefings = useBriefings(sageId, totalMessages, report);
   // would reflow the page for nothing. A new turn replaces it once loaded.
   const [shown, setShown] = useState<Turn | null>(null);
   const [outgoing, setOutgoing] = useState<Outgoing[]>([]);
@@ -1411,21 +1548,45 @@ function SageChat({ sageId }: { sageId: string }) {
     }
     rpc.call("sages_remove", { id: sage.id }).then(toList, report);
   };
+  /** Briefings created or updated during the given live turn. */
+  const liveBriefingsFor = (turn: Turn | null): BriefingWithHistory[] =>
+    turn?.turnStart == null
+      ? []
+      : briefings.filter((briefing) => briefing.updatedI >= turn.turnStart!);
   /** The logged chat; before a turn, up to where the turn's thread starts. */
-  const transcript = (turn: Turn | null) => (
-    <Transcript
-      messages={
-        turn?.turnStart == null
-          ? history.messages
-          : history.messages.filter((message) => message.i < turn.turnStart!)
-      }
-      more={history.more}
-      onLoadEarlier={history.loadEarlier}
-      acolytes={acolytes}
-    />
+  const transcript = (turn: Turn | null) => {
+    const turnStart = turn?.turnStart ?? null;
+    const liveBriefings = liveBriefingsFor(turn);
+    const hiddenMessageIds = new Set<number>();
+    for (const briefing of liveBriefings) {
+      for (const id of briefing.rolledMessageIds) hiddenMessageIds.add(id);
+    }
+    return (
+      <Transcript
+        messages={
+          turnStart === null
+            ? history.messages
+            : history.messages.filter((message) => message.i < turnStart)
+        }
+        briefings={
+          turnStart === null
+            ? briefings
+            : briefings.filter((briefing) => briefing.updatedI < turnStart)
+        }
+        hiddenMessageIds={hiddenMessageIds}
+        more={history.more}
+        onLoadEarlier={history.loadEarlier}
+        acolytes={acolytes}
+      />
+    );
+  };
+  const trailingFor = (turn: Turn) => (
+    <>
+      <TurnBriefings briefings={liveBriefingsFor(turn)} acolytes={acolytes} />
+      {outbox}
+    </>
   );
   const seeds = (sage.defaults ?? {}) as Partial<NewThreadRequest>;
-
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col">
       <header className="flex shrink-0 items-center gap-2 border-b border-border py-2 pl-4 pr-3">
@@ -1609,7 +1770,7 @@ function SageChat({ sageId }: { sageId: string }) {
                 turn={turn}
                 visible={turn === shown}
                 leading={transcript(turn)}
-                trailing={outbox}
+                trailing={trailingFor(turn)}
                 asking={asking && turn.threadId === sage.threadId}
                 onReady={() => setShown(turn)}
               />
