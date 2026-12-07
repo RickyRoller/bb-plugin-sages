@@ -1,7 +1,13 @@
-import { useState, type ReactNode } from "react";
-import { UrlLink, useBbNavigate } from "@get-bb/plugin-sdk/app";
+import { useCallback, useState, type ReactNode } from "react";
+import {
+  experimental_ImageLightbox as ImageLightbox,
+  experimental_usePluginId as usePluginId,
+  UrlLink,
+  useBbNavigate,
+} from "@get-bb/plugin-sdk/app";
 import { Icon } from "@/components/ui/icon";
 import {
+  briefingMediaUrl,
   resolveProgress,
   type Briefing,
   type BriefingCheck,
@@ -9,10 +15,10 @@ import {
   type BriefingItem,
   type BriefingItemStatus,
   type BriefingLink,
+  type BriefingMedia,
   type BriefingStatus,
   type TranscriptMessage,
 } from "./briefing-contract";
-
 interface StatusStyle {
   label: string;
   badgeClass: string;
@@ -136,12 +142,171 @@ const PILL_BASE =
 
 const NEEDS_YOU_HEADING = [
   "mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold",
-  "uppercase tracking-wide text-amber-700 dark:text-amber-300",
+  "uppercase tracking-wide text-amber-600 dark:text-amber-400",
 ].join(" ");
 
 const TOGGLE_CLASS =
   "inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground";
 
+const MEDIA_THUMB_CLASS = [
+  "group relative flex min-w-24 max-w-36 shrink-0 cursor-pointer flex-col",
+  "overflow-hidden rounded-lg border border-border/80 bg-muted/30 text-left",
+  "transition-colors hover:border-foreground/30 focus-visible:outline-none",
+  "focus-visible:ring-2 focus-visible:ring-ring",
+].join(" ");
+
+const MEDIA_FRAME_CLASS =
+  "relative flex h-24 w-full items-center justify-center overflow-hidden bg-muted/40";
+
+const MEDIA_HEADER_CLASS = [
+  "mb-1.5 flex items-center justify-between gap-2 text-[11px]",
+  "font-medium uppercase tracking-wide text-muted-foreground",
+].join(" ");
+
+const MEDIA_CAPTION_CLASS = [
+  "w-full max-w-36 truncate border-t border-border/50 px-1.5 py-1",
+  "text-[11px] text-muted-foreground group-hover:text-foreground",
+].join(" ");
+
+const MEDIA_PLAY_OVERLAY_CLASS = [
+  "absolute inset-0 flex items-center justify-center bg-black/25",
+  "transition-colors group-hover:bg-black/35",
+].join(" ");
+
+const MEDIA_PLAY_BADGE_CLASS =
+  "flex size-7 items-center justify-center rounded-full bg-black/65 text-white shadow-sm";
+
+function MediaPreview({
+  item,
+  src,
+  label,
+}: {
+  item: BriefingMedia;
+  src: string;
+  label: string;
+}) {
+  if (item.kind !== "video") {
+    return (
+      <img
+        src={src}
+        alt={label}
+        loading="lazy"
+        className="max-h-24 max-w-36 h-auto w-auto object-contain"
+      />
+    );
+  }
+  return (
+    <>
+      <video
+        src={src}
+        muted
+        playsInline
+        preload="metadata"
+        className="max-h-24 max-w-36 h-auto w-auto object-contain pointer-events-none"
+      />
+      <span aria-hidden="true" className={MEDIA_PLAY_OVERLAY_CLASS}>
+        <span className={MEDIA_PLAY_BADGE_CLASS}>
+          <Icon name="Play" className="size-3.5 translate-x-[1px]" />
+        </span>
+      </span>
+    </>
+  );
+}
+
+function MediaThumb({
+  item,
+  src,
+  onOpen,
+}: {
+  item: BriefingMedia;
+  src: string;
+  onOpen: () => void;
+}) {
+  const label = item.caption || item.filename;
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      aria-label={`Open ${item.kind}: ${label}`}
+      title={label}
+      className={MEDIA_THUMB_CLASS}
+    >
+      <div className={MEDIA_FRAME_CLASS}>
+        <MediaPreview item={item} src={src} label={label} />
+      </div>
+      <span className={MEDIA_CAPTION_CLASS}>{label}</span>
+    </button>
+  );
+}
+
+function MediaStrip({
+  sageId,
+  media,
+}: {
+  sageId: string;
+  media: readonly BriefingMedia[];
+}) {
+  const pluginId = usePluginId();
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const count = media.length;
+  const active =
+    activeIndex !== null && activeIndex >= 0 && activeIndex < count
+      ? media[activeIndex]!
+      : null;
+
+  const onClose = useCallback(() => setActiveIndex(null), []);
+  const onPrevious = useCallback(() => {
+    setActiveIndex((current) =>
+      current === null || count === 0 ? null : (current - 1 + count) % count,
+    );
+  }, [count]);
+  const onNext = useCallback(() => {
+    setActiveIndex((current) =>
+      current === null || count === 0 ? null : (current + 1) % count,
+    );
+  }, [count]);
+
+  const activeSrc =
+    active !== null ? briefingMediaUrl(pluginId, sageId, active.id) : null;
+  const activeTitle = active !== null ? (active.caption || active.filename) : "";
+  const navigationStatus =
+    active !== null
+      ? count > 1
+        ? `${activeIndex! + 1} / ${count} — ${activeTitle}`
+        : activeTitle
+      : undefined;
+
+  return (
+    <div className="border-t border-border/60 px-3.5 py-2.5">
+      <div className={MEDIA_HEADER_CLASS}>
+        <span>Media ({count})</span>
+        <span className="font-normal normal-case">Click to inspect</span>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {media.map((item, index) => (
+          <MediaThumb
+            key={`${item.id}-${index}`}
+            item={item}
+            src={briefingMediaUrl(pluginId, sageId, item.id)}
+            onOpen={() => setActiveIndex(index)}
+          />
+        ))}
+      </div>
+      <ImageLightbox
+        isOpen={active !== null}
+        imageSrc={activeSrc}
+        imageAlt={activeTitle}
+        title={activeTitle}
+        mediaType={active?.kind ?? "image"}
+        hasMultipleImages={count > 1}
+        onPrevious={count > 1 ? onPrevious : undefined}
+        onNext={count > 1 ? onNext : undefined}
+        navigationStatus={navigationStatus}
+        onClose={onClose}
+      />
+    </div>
+  );
+}
 
 function BriefingLinkChip({
   link,
@@ -426,7 +591,7 @@ export function BriefingCard({
         <div
           role="region"
           aria-label="Needs your input"
-          className="border-t border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5"
+          className="border-t border-border/60 border-l-2 border-l-amber-500/70 bg-muted/30 px-3.5 py-2.5"
         >
           <div className={NEEDS_YOU_HEADING}>
             <Icon name="AlertCircle" className="size-3.5 shrink-0" />
@@ -473,6 +638,10 @@ export function BriefingCard({
             ))}
           </ul>
         </div>
+      ) : null}
+
+      {data.media.length > 0 ? (
+        <MediaStrip sageId={briefing.sageId} media={data.media} />
       ) : null}
 
       {data.checks.length > 0 ? <ChecksStrip checks={data.checks} /> : null}

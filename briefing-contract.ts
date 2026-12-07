@@ -58,6 +58,47 @@ export const briefingCheckSchema = z.object({
 });
 export type BriefingCheck = z.infer<typeof briefingCheckSchema>;
 
+export const briefingMediaKindSchema = z.enum(["image", "video"]);
+export type BriefingMediaKind = z.infer<typeof briefingMediaKindSchema>;
+
+export const BRIEFING_MEDIA_ROUTE = "/briefing-media";
+
+export function briefingMediaUrl(
+  pluginId: string,
+  sageId: string,
+  mediaId: string,
+): string {
+  const encodedPlugin = encodeURIComponent(pluginId);
+  const params = new URLSearchParams({ sageId, id: mediaId });
+  return `/api/v1/plugins/${encodedPlugin}/http${BRIEFING_MEDIA_ROUTE}?${params}`;
+}
+
+export const briefingMediaInputSchema = z.object({
+  path: z
+    .string()
+    .trim()
+    .min(1)
+    .max(1000)
+    .describe(
+      "Absolute local path to a screenshot or screen recording (png, jpg, webp, gif, mp4, mov, webm)",
+    ),
+  caption: z.string().trim().max(240).optional(),
+  kind: briefingMediaKindSchema
+    .optional()
+    .describe("Optional; inferred from file extension when omitted"),
+});
+export type BriefingMediaInput = z.infer<typeof briefingMediaInputSchema>;
+
+export const briefingMediaSchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  kind: briefingMediaKindSchema,
+  mimeType: z.string().trim().min(1).max(120),
+  filename: z.string().trim().min(1).max(255),
+  caption: z.string().trim().max(240).optional(),
+  sourcePath: z.string().trim().min(1).max(1000).optional(),
+});
+export type BriefingMedia = z.infer<typeof briefingMediaSchema>;
+
 export const briefingProgressSchema = z
   .object({
     done: z.number().int().min(0),
@@ -78,20 +119,30 @@ export const briefingDataSchema = z.object({
   items: z.array(briefingItemSchema).max(30).default([]),
   changes: z.array(z.string().trim().min(1).max(400)).max(30).default([]),
   checks: z.array(briefingCheckSchema).max(20).default([]),
+  media: z.array(briefingMediaSchema).max(24).default([]),
 });
 export type BriefingData = z.infer<typeof briefingDataSchema>;
 
-export const briefingToolInputSchema = briefingDataSchema.extend({
-  id: z
-    .string()
-    .trim()
-    .min(1)
-    .max(64)
-    .optional()
-    .describe(
-      "Existing briefing id to update and pull to latest; omit for a new one",
-    ),
-});
+export const briefingToolInputSchema = briefingDataSchema
+  .omit({ media: true })
+  .extend({
+    id: z
+      .string()
+      .trim()
+      .min(1)
+      .max(64)
+      .optional()
+      .describe(
+        "Existing briefing id to update and pull to latest; omit for a new one",
+      ),
+    media: z
+      .array(briefingMediaInputSchema)
+      .max(24)
+      .optional()
+      .describe(
+        "Screenshots or recordings (absolute local paths) for thumbnails and lightbox. Omit on update to keep existing.",
+      ),
+  });
 export type BriefingToolInput = z.infer<typeof briefingToolInputSchema>;
 
 export const briefingSchema = z.object({

@@ -241,6 +241,10 @@ verification checks, and decisions/questions for the user.
   above workstream details and verification checks.
 - Put tests, typecheck, builds, and runtime verification in checks rather than
   prose so verification stays compact and scannable.
+- Attach screenshots or screen recordings (e.g. from device-validator or
+  GhostEye) in media as absolute local paths with brief captions so the user
+  can browse them in the card's thumbnail strip and lightbox. Omit media on
+  updates to keep existing attachments.
 - If a recent briefing for the same workstream is still UNREAD (shown in your
   context after the view), pass its id to update it in place and pull it to the
   bottom of the chat instead of posting another summary turn.

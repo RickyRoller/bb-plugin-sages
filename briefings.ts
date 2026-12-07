@@ -4,6 +4,7 @@ import {
   briefingDataSchema,
   type Briefing,
   type BriefingData,
+  type BriefingMedia,
   type BriefingToolInput,
   type BriefingWithHistory,
   type TranscriptMessage,
@@ -45,6 +46,8 @@ interface BriefingRow {
 export interface UpsertBriefingOptions {
   sageId: string;
   input: BriefingToolInput;
+  /** Resolved stored media for this upsert, or undefined to preserve existing on update. */
+  media?: readonly BriefingMedia[];
   /** The first message index of the turn calling sage_briefing, if known. */
   turnStart: number | null;
   /** Total messages currently logged in the chat (next message index). */
@@ -176,14 +179,17 @@ export class BriefingStore {
    * render position (`updatedI`) forward and rolling prior work/sage turns in.
    */
   upsert(options: UpsertBriefingOptions): UpsertBriefingResult {
-    const { sageId, input, turnStart, messageCount } = options;
+    const { sageId, input, media, turnStart, messageCount } = options;
     const now = options.now ?? new Date().toISOString();
-    const { id: requestedId, ...rawData } = input;
-    const data: BriefingData = briefingDataSchema.parse(rawData);
+    const { id: requestedId, media: _rawMedia, ...rawData } = input;
     const latestI = Math.max(0, messageCount - 1);
     const positionI = Math.max(turnStart ?? latestI, latestI);
 
     if (requestedId === undefined) {
+      const data: BriefingData = briefingDataSchema.parse({
+        ...rawData,
+        media: media ?? [],
+      });
       const id = `bf_${randomUUID().slice(0, 8)}`;
       const anchorI = turnStart ?? latestI;
       this.sql.upsert.run(
@@ -225,6 +231,11 @@ export class BriefingStore {
           : `Available: ${available}`;
       throw new Error(`No briefing "${requestedId}" in this chat. ${hint}`);
     }
+
+    const data: BriefingData = briefingDataSchema.parse({
+      ...rawData,
+      media: media ?? existing.data.media,
+    });
 
     const rolled = this.collectRolledIds(
       sageId,

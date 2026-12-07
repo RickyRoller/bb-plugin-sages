@@ -3,6 +3,7 @@ import { test } from "node:test";
 import Database from "better-sqlite3";
 import { Chat, MIGRATIONS } from "./optchat.ts";
 import {
+  briefingDataSchema,
   briefingToolInputSchema,
   foldTranscript,
   resolveProgress,
@@ -195,7 +196,7 @@ test("foldTranscript hides rolled work/sage messages and preserves user messages
     updatedI: 4,
     updateCount: 2,
     rolledMessageIds: [0, 1, 2, 3], // Even if 0 (user) were listed, user stays inline.
-    data: briefingToolInputSchema.parse({
+    data: briefingDataSchema.parse({
       title: "Multi-lane summary",
       status: "ready",
       items: [
@@ -227,7 +228,7 @@ test("foldTranscript hides rolled work/sage messages and preserves user messages
 
 test("resolveProgress prefers explicit progress and falls back to items", () => {
   const fromItems = resolveProgress(
-    briefingToolInputSchema.parse({
+    briefingDataSchema.parse({
       title: "Lanes",
       status: "working",
       items: [
@@ -240,7 +241,7 @@ test("resolveProgress prefers explicit progress and falls back to items", () => 
   assert.deepEqual(fromItems, { done: 2, total: 3, percent: 67, label: null });
 
   const explicit = resolveProgress(
-    briefingToolInputSchema.parse({
+    briefingDataSchema.parse({
       title: "Migration",
       status: "working",
       progress: { done: 4, total: 5, label: "shards" },
@@ -250,7 +251,7 @@ test("resolveProgress prefers explicit progress and falls back to items", () => 
   assert.deepEqual(explicit, { done: 4, total: 5, percent: 80, label: "shards" });
 
   const none = resolveProgress(
-    briefingToolInputSchema.parse({
+    briefingDataSchema.parse({
       title: "Single change",
       status: "ready",
       changes: ["Updated README"],
@@ -279,6 +280,68 @@ test("deleteForSage clears only that sage's briefings", () => {
     store.deleteForSage("sage-1");
     assert.equal(store.list("sage-1").length, 0);
     assert.equal(store.list("sage-2").length, 1);
+  } finally {
+    chat.dispose();
+  }
+});
+
+test("updating a briefing preserves existing media when omitted and replaces it when provided", () => {
+  const { chat, store } = setupDb();
+  try {
+    chat.append("user", "Validate build");
+    const shot1 = {
+      id: "0123456789abcdef.png",
+      kind: "image" as const,
+      mimeType: "image/png",
+      filename: "home.png",
+      caption: "Home screen",
+      sourcePath: "/tmp/home.png",
+    };
+    const video1 = {
+      id: "fedcba9876543210.mp4",
+      kind: "video" as const,
+      mimeType: "video/mp4",
+      filename: "flow.mp4",
+      caption: "Flow recording",
+      sourcePath: "/tmp/flow.mp4",
+    };
+
+    const created = store.upsert({
+      sageId: "sage-1",
+      input: briefingToolInputSchema.parse({
+        title: "Validation",
+        status: "working",
+      }),
+      media: [shot1],
+      turnStart: 0,
+      messageCount: 1,
+    });
+    assert.deepEqual(created.briefing.data.media, [shot1]);
+
+    const kept = store.upsert({
+      sageId: "sage-1",
+      input: briefingToolInputSchema.parse({
+        id: created.briefing.id,
+        title: "Validation",
+        status: "ready",
+      }),
+      turnStart: 0,
+      messageCount: 1,
+    });
+    assert.deepEqual(kept.briefing.data.media, [shot1]);
+
+    const replaced = store.upsert({
+      sageId: "sage-1",
+      input: briefingToolInputSchema.parse({
+        id: created.briefing.id,
+        title: "Validation",
+        status: "ready",
+      }),
+      media: [shot1, video1],
+      turnStart: 0,
+      messageCount: 1,
+    });
+    assert.deepEqual(replaced.briefing.data.media, [shot1, video1]);
   } finally {
     chat.dispose();
   }

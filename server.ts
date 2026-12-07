@@ -17,6 +17,7 @@ import {
   briefingWithHistorySchema,
 } from "./briefing-contract.ts";
 import { BRIEFING_MIGRATIONS, BriefingStore } from "./briefings.ts";
+import { BRIEFING_MEDIA_ROUTE, BriefingMediaStore } from "./briefing-media.ts";
 import {
   ENVOY_USAGE,
   LANE_MESSAGE_TOOL,
@@ -445,6 +446,15 @@ export default async function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
   bb.storage.migrate(db, [...MIGRATIONS, ...BRIEFING_MIGRATIONS]);
   const briefings = new BriefingStore(db);
+  const briefingMedia = new BriefingMediaStore(() =>
+    bb.storage.experimental_directory(),
+  );
+  bb.http.route("GET", BRIEFING_MEDIA_ROUTE, (context) =>
+    briefingMedia.serve(context.req.raw),
+  );
+  bb.http.route("HEAD", BRIEFING_MEDIA_ROUTE, (context) =>
+    briefingMedia.serve(context.req.raw),
+  );
   /** Briefing ids emitted during an active turn, to advance updatedI when the turn logs its end. */
   const turnBriefings = new Map<string, string[]>();
   const list = (value: string) =>
@@ -901,6 +911,7 @@ export default async function plugin(bb: BbPluginApi) {
     chatOf(id).destroy();
     chats.delete(id);
     briefings.deleteForSage(id);
+    await briefingMedia.deleteForSage(id);
     turnBriefings.delete(id);
     await bb.storage.kv.delete(`cursor:${id}`);
     await writeSages(sages.filter((sage) => sage.id !== id));
@@ -2296,9 +2307,20 @@ export default async function plugin(bb: BbPluginApi) {
         return serial(sage.id, async () => {
           await drain(sage.id).catch(() => {});
           const current = findSage(sage.id);
+          const existing =
+            input.id !== undefined ? briefings.get(current.id, input.id) : null;
+          const resolvedMedia =
+            input.media !== undefined
+              ? await briefingMedia.ingest(
+                  current.id,
+                  input.media,
+                  existing?.data.media ?? [],
+                )
+              : undefined;
           const { briefing, created } = briefings.upsert({
             sageId: current.id,
             input,
+            media: resolvedMedia,
             turnStart: current.turnStart,
             messageCount: chatOf(current.id).stats().messages,
           });

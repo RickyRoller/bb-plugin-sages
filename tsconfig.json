@@ -25,6 +25,8 @@
     "server.ts",
     "briefing-contract.ts",
     "briefings.ts",
+    "briefing-media.ts",
+    "briefing-media.test.ts",
     "briefing-card.tsx",
     "briefings.test.ts",
     "envoys.ts",

@@ -89,6 +89,22 @@ const sampleBriefing = {
       { name: "tests", status: "pass", detail: "68/68 passed" },
       { name: "live UI", status: "skipped", detail: "Awaiting user OK to reload" },
     ],
+    media: [
+      {
+        id: "0123456789abcdef.png",
+        kind: "image",
+        mimeType: "image/png",
+        filename: "wallet-home.png",
+        caption: "Wallet home after login",
+      },
+      {
+        id: "fedcba9876543210.mp4",
+        kind: "video",
+        mimeType: "video/mp4",
+        filename: "note-transition.mp4",
+        caption: "Add note transition",
+      },
+    ],
   },
   createdAt: "2026-12-04T10:00:00.000Z",
   updatedAt: "2026-12-04T10:15:00.000Z",
@@ -183,6 +199,31 @@ test("BriefingCard renders sections, toggles details/history, and navigates thre
       method: "toThread",
       threadId: "thr_wallet1",
     });
+
+    // Media thumbnails render with plugin HTTP URLs and open the lightbox on click.
+    assert.match(slot.container.textContent ?? "", /Media \(2\)/);
+    const thumbImg = slot.container.querySelector('img[alt="Wallet home after login"]');
+    assert.ok(thumbImg, "Image thumbnail should render");
+    assert.equal(
+      thumbImg.getAttribute("src"),
+      "/api/v1/plugins/test-plugin/http/briefing-media?sageId=sage-1&id=0123456789abcdef.png",
+    );
+    const thumbVideo = slot.container.querySelector("video");
+    assert.ok(thumbVideo, "Video thumbnail should render");
+    assert.equal(
+      thumbVideo.getAttribute("src"),
+      "/api/v1/plugins/test-plugin/http/briefing-media?sageId=sage-1&id=fedcba9876543210.mp4",
+    );
+    const openShotBtn = slot.container.querySelector(
+      'button[aria-label="Open image: Wallet home after login"]',
+    );
+    assert.ok(openShotBtn, "Image thumbnail button should exist");
+    fireEvent.click(openShotBtn);
+    assert.equal(
+      slot.container.querySelectorAll('img[alt="Wallet home after login"]').length,
+      2,
+      "Clicking thumbnail should open lightbox with the active image",
+    );
   } finally {
     slot.unmount();
   }
@@ -203,6 +244,7 @@ test("BriefingCard omits optional sections cleanly for a minimal single-turn rep
       items: [],
       changes: ["Fixed null check in parser"],
       checks: [{ name: "tests", status: "pass" }],
+      media: [],
     },
     createdAt: "2026-12-04T11:00:00.000Z",
     updatedAt: "2026-12-04T11:00:00.000Z",
@@ -224,6 +266,7 @@ test("BriefingCard omits optional sections cleanly for a minimal single-turn rep
     assert.doesNotMatch(text, /Workstreams/);
     assert.doesNotMatch(text, /Show history/);
     assert.doesNotMatch(text, /Details/);
+    assert.doesNotMatch(text, /Media \(/);
   } finally {
     slot.unmount();
   }
