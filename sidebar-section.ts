@@ -39,6 +39,12 @@ const linkBase = {
   /** A dot after the label: the linked chat's turn, running or unseen. */
   status: z.enum(["working", "unread", "error"]).nullable(),
 };
+/** Plain links beside a lane's project on its row: its PRs ("#123"). */
+const detailLinkSchema = z.object({
+  label: z.string(),
+  href: z.string(),
+  title: z.string().nullable(),
+});
 
 export const sidebarSectionContract = defineRpcContract({
   "sidebar-section.v1.get": {
@@ -59,6 +65,7 @@ export const sidebarSectionContract = defineRpcContract({
             z.object({
               threadId: z.string(),
               badges: z.array(badgeSchema),
+              detailLinks: z.array(detailLinkSchema),
               activityAt: z.number().nullable(),
             }),
           ),
@@ -77,6 +84,7 @@ export const sidebarSectionContract = defineRpcContract({
                 z.object({
                   threadId: z.string(),
                   badges: z.array(badgeSchema),
+                  detailLinks: z.array(detailLinkSchema),
                   activityAt: z.number().nullable(),
                 }),
               ),
@@ -363,12 +371,19 @@ export function registerSidebarSection(
                     threadId: lane.threadId!,
                     activityAt: null,
                     badges: extra.get(`${envoy.id}:${lane.id}`) ?? [],
+                    detailLinks: lane.prs.map((pr) => ({
+                      label: `#${pr.number}`,
+                      href: pr.url,
+                      title: `${pr.owner}/${pr.repo}#${pr.number}`,
+                    })),
                   })),
               })),
               threads: envoys.map((envoy) => ({
                 threadId: envoy.threadId!,
                 activityAt: activity.get(envoy.id) ?? null,
                 badges: [...issueBadge(envoy), ...(extra.get(envoy.id) ?? [])],
+                // Lanes only: an older Envoy's row keeps its PRs off the row.
+                detailLinks: [],
               })),
             },
           ],

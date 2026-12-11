@@ -190,6 +190,13 @@ test("an Envoy with a chat heads its lanes; each lane gets its own workspace bad
     lanes: [
       { id: "l1", name: "Web UI", projectId: "project-1", threadId: "lane-1", environmentId: "env-l1", creation: "ready", error: null, createdAt: "2026-10-26T00:00:00Z" },
       { id: "l2", name: "Server API", projectId: "project-2", threadId: "lane-2", environmentId: "env-l2", creation: "ready", error: null, createdAt: "2026-10-26T00:00:00Z" },
+      {
+        id: "l3", name: "Wallet", projectId: "project-3", threadId: "lane-3", environmentId: "env-l3", creation: "ready", error: null, createdAt: "2026-10-26T00:00:00Z",
+        prs: [
+          { url: "https://github.com/phantom/wallet-base/pull/46432", owner: "phantom", repo: "wallet-base", number: 46432 },
+          { url: "https://github.com/phantom/wallet-base/pull/46433", owner: "phantom", repo: "wallet-base", number: 46433 },
+        ],
+      },
     ],
   });
   const asked: any[] = [];
@@ -215,15 +222,23 @@ test("an Envoy with a chat heads its lanes; each lane gets its own workspace bad
         ? { id, name: "d", parentId: null, running: false, unread: true, error: "The turn failed" }
         : undefined,
     reorderSages: async (ids) => ids,
-    envoys: () => [envoy("a", "thread-a"), chat],
+    envoys: () => [
+      envoySchema.parse({
+        ...envoy("a", "thread-a"),
+        prs: [{ url: "https://github.com/acme/web/pull/7", owner: "acme", repo: "web", number: 7 }],
+      }),
+      chat,
+    ],
     hiddenBadges: () => [],
   });
   const { sections } = (await harness.behavior.callRpc("sidebar-section.v1.get", {
-    threadIds: ["thread-a", "lane-1"],
+    threadIds: ["thread-a", "lane-1", "lane-3"],
   })) as any;
   const envoys = sections.find((each: any) => each.id === "envoys");
   // The older Envoy is still its thread; the chat Envoy is a group.
   assert.deepEqual(envoys.threads.map((t: any) => t.threadId), ["thread-a"]);
+  // Lanes only: an older Envoy's PRs stay off its row.
+  assert.deepEqual(envoys.threads[0].detailLinks, []);
   assert.equal(envoys.groups.length, 1);
   const group = envoys.groups[0];
   assert.equal(group.label, "d");
@@ -235,8 +250,18 @@ test("an Envoy with a chat heads its lanes; each lane gets its own workspace bad
   assert.deepEqual(group.badges.map((b: any) => b.label), ["[APP-1]"]);
   // Only lanes in the sidebar are listed, each with its own badges.
   assert.deepEqual(group.threads, [
-    { threadId: "lane-1", activityAt: null, badges: [{ label: "Server 8081", tone: "neutral", placement: "meta", href: null, title: null }] },
+    { threadId: "lane-1", activityAt: null, badges: [{ label: "Server 8081", tone: "neutral", placement: "meta", href: null, title: null }], detailLinks: [] },
+    {
+      threadId: "lane-3",
+      activityAt: null,
+      badges: [],
+      // A lane's PRs sit beside its project, each linking to GitHub.
+      detailLinks: [
+        { label: "#46432", href: "https://github.com/phantom/wallet-base/pull/46432", title: "phantom/wallet-base#46432" },
+        { label: "#46433", href: "https://github.com/phantom/wallet-base/pull/46433", title: "phantom/wallet-base#46433" },
+      ],
+    },
   ]);
   // Decorators see each lane as a workspace of its own.
-  assert.deepEqual(asked.map((each) => each.id), ["a", "d:l1", "d:l2"]);
+  assert.deepEqual(asked.map((each) => each.id), ["a", "d:l1", "d:l2", "d:l3"]);
 });
