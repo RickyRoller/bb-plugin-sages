@@ -29,7 +29,12 @@ import {
 } from "./envoys.ts";
 import { issueText, type Envoy } from "./envoy-contract.ts";
 import { nudgeSidebar, registerSidebarSection } from "./sidebar-section.ts";
-import { mentionContext, mentionItems } from "./mentions.ts";
+import {
+  envoyMentionContext,
+  envoyMentionItems,
+  mentionContext,
+  mentionItems,
+} from "./mentions.ts";
 import { MissingCli, runDirect, type ModelChoice } from "./harness.ts";
 import {
   COMPACTION_PROMPT,
@@ -1795,6 +1800,18 @@ export default async function plugin(bb: BbPluginApi) {
       const sage = findSage(itemId);
       const lead = sages.find((each) => each.id === sage.parentId);
       return { context: mentionContext(sage, lead) };
+    },
+  });
+
+  bb.ui.registerMentionProvider({
+    id: "envoy",
+    label: "Envoys",
+    search: ({ query }) => envoyMentionItems([...envoys.list()], query),
+    // Runs at send time; a throw blocks the send with this message.
+    resolve(itemId) {
+      const envoy = envoys.get(itemId);
+      if (!envoy) throw new Error(`Envoy not found: ${itemId}`);
+      return { context: envoyMentionContext(envoy) };
     },
   });
 

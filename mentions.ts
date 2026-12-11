@@ -70,3 +70,88 @@ export function mentionContext(
     .filter(Boolean)
     .join("\n");
 }
+
+// @-mentions of open Envoys, matched by current title, issue key or lane name.
+
+export interface MentionableEnvoy {
+  id: string;
+  name: string;
+  lifecycle: "creating" | "active" | "parked" | "completed" | "cancelled";
+  issue: { key: string; url: string } | null;
+  threadId: string | null;
+  chatId: string | null;
+  prs: readonly { url: string }[];
+  lanes: readonly {
+    name: string;
+    threadId: string | null;
+    prs: readonly { url: string }[];
+    replacedBy: string | null;
+  }[];
+  createdAt: string;
+}
+
+const OPEN_LIFECYCLES: readonly MentionableEnvoy["lifecycle"][] = ["creating", "active", "parked"];
+
+const liveLanes = (envoy: MentionableEnvoy) => envoy.lanes.filter((lane) => lane.replacedBy === null);
+
+function laneSummary(names: readonly string[]): string {
+  if (names.length <= 2) return names.join(", ");
+  return `${names.slice(0, 2).join(", ")} +${names.length - 2}`;
+}
+
+export function envoyMentionItems(envoys: readonly MentionableEnvoy[], query: string) {
+  const needle = query.trim().toLowerCase();
+  const matches = (envoy: MentionableEnvoy) =>
+    !needle ||
+    envoy.name.toLowerCase().includes(needle) ||
+    (envoy.issue?.key.toLowerCase().includes(needle) ?? false) ||
+    liveLanes(envoy).some((lane) => lane.name.toLowerCase().includes(needle));
+  return envoys
+    .filter((envoy) => OPEN_LIFECYCLES.includes(envoy.lifecycle) && matches(envoy))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, MAX_ITEMS)
+    .map((envoy) => {
+      const parts = [
+        envoy.lifecycle === "parked" ? "Parked" : envoy.lifecycle === "creating" ? "Creating" : "",
+        envoy.issue ? `[${envoy.issue.key}]` : "",
+        laneSummary(liveLanes(envoy).map((lane) => lane.name)),
+      ].filter(Boolean);
+      return {
+        id: envoy.id,
+        title: envoy.name,
+        subtitle: parts.length ? parts.join(" · ") : "Envoy",
+        icon: "sages/envoy",
+      };
+    });
+}
+
+export function envoyMentionContext(envoy: MentionableEnvoy): string {
+  const prs = (list: readonly { url: string }[]) => list.map((pr) => pr.url).join(", ");
+  const lines = [
+    `The user mentioned the Envoy "${envoy.name}" (id ${envoy.id}, ${envoy.lifecycle}).`,
+    envoy.issue ? `Issue: ${envoy.issue.key} (${envoy.issue.url})` : "",
+  ];
+  if (envoy.chatId) {
+    const lanes = liveLanes(envoy);
+    if (lanes.length) {
+      lines.push("Lanes:");
+      for (const lane of lanes)
+        lines.push(
+          `- ${lane.name}${lane.threadId ? ` @thread:${lane.threadId}` : ""}${lane.prs.length ? ` (PRs: ${prs(lane.prs)})` : ""}`,
+        );
+    }
+    if (envoy.prs.length) lines.push(`PRs: ${prs(envoy.prs)}`);
+    lines.push(
+      `Inspect it with \`bb sages envoy show ${envoy.id}\`. Send it a message as a new turn with \`bb sages envoy tell ${envoy.id} "<message>"\`.`,
+    );
+  } else if (envoy.threadId) {
+    lines.push(`Its thread: @thread:${envoy.threadId}`);
+    if (envoy.prs.length) lines.push(`PRs: ${prs(envoy.prs)}`);
+    lines.push(
+      `Inspect it with \`bb sages envoy show ${envoy.id}\`. Send it a message with \`bb thread tell ${envoy.threadId}\`.`,
+    );
+  } else {
+    lines.push(`It has no thread yet; inspect it with \`bb sages envoy show ${envoy.id}\`.`);
+  }
+  return lines.filter(Boolean).join("\n");
+}
