@@ -40,6 +40,8 @@
     "optchat.test.ts",
     "outbox.ts",
     "outbox.test.ts",
+    "scroll-follow.ts",
+    "scroll-follow.test.ts",
     "prompts.ts",
     "app.tsx",
     "components",

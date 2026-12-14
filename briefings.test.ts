@@ -4,6 +4,7 @@ import Database from "better-sqlite3";
 import { Chat, MIGRATIONS } from "./optchat.ts";
 import {
   briefingDataSchema,
+  briefingsInWindow,
   briefingToolInputSchema,
   foldTranscript,
   resolveProgress,
@@ -345,4 +346,48 @@ test("updating a briefing preserves existing media when omitted and replaces it 
   } finally {
     chat.dispose();
   }
+});
+
+test("briefingsInWindow holds back briefings older than the loaded page until it loads", () => {
+  const message = (i: number): TranscriptMessage => ({
+    i,
+    kind: i % 2 === 0 ? "user" : "sage",
+    text: `m${i}`,
+    date: "2026-12-04T10:00:00Z",
+  });
+  const briefing = (id: string, updatedI: number) => ({
+    id,
+    sageId: "sage-1",
+    anchorI: updatedI,
+    updatedI,
+    updateCount: 1,
+    rolledMessageIds: [],
+    data: briefingDataSchema.parse({ title: id, status: "ready", items: [] }),
+    createdAt: "2026-12-04T10:00:00Z",
+    updatedAt: "2026-12-04T10:00:00Z",
+  });
+  const briefings = [briefing("old", 3), briefing("edge", 10), briefing("new", 12)];
+  const order = (messages: TranscriptMessage[], more: boolean) =>
+    foldTranscript(messages, briefingsInWindow(briefings, messages, more)).map(
+      (entry) =>
+        entry.kind === "message" ? `msg:${entry.message.i}` : `bf:${entry.briefing.id}`,
+    );
+
+  const latest = [10, 11, 12, 13].map(message);
+  // Older messages unloaded: "old" waits instead of heading the page.
+  assert.deepEqual(order(latest, true), [
+    "msg:10", "bf:edge", "msg:11", "msg:12", "bf:new", "msg:13",
+  ]);
+  // Whole chat loaded: every briefing shows.
+  assert.deepEqual(order(latest, false), [
+    "bf:old", "msg:10", "bf:edge", "msg:11", "msg:12", "bf:new", "msg:13",
+  ]);
+  // An earlier page reaches back past it: it shows in place.
+  const earlier = [2, 3, 4, ...latest.map((m) => m.i)].map(message);
+  assert.deepEqual(order(earlier, true).slice(0, 4), [
+    "msg:2", "msg:3", "bf:old", "msg:4",
+  ]);
+  // History not in yet: nothing flashes in ahead of it.
+  assert.deepEqual(briefingsInWindow(briefings, [], false), []);
+  assert.deepEqual(briefingsInWindow(briefings, [], true), []);
 });

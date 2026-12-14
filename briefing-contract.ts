@@ -285,3 +285,21 @@ export function foldTranscript<M extends TranscriptMessage>(
 
   return entries;
 }
+
+/**
+ * The briefings that belong to the loaded page of history. While earlier
+ * messages are still unloaded (`more`), briefings last updated before the
+ * first loaded message wait for that page, rather than piling up above it.
+ * With no messages loaded (history not in yet) none show, so briefings that
+ * resolve first do not flash in and vanish once the page arrives.
+ */
+export function briefingsInWindow<B extends Pick<Briefing, "updatedI">>(
+  briefings: readonly B[],
+  messages: readonly Pick<TranscriptMessage, "i">[],
+  more: boolean,
+): readonly B[] {
+  const first = messages[0];
+  if (first === undefined) return [];
+  if (!more) return briefings;
+  return briefings.filter((briefing) => briefing.updatedI >= first.i);
+}

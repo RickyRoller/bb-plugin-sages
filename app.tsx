@@ -41,6 +41,7 @@ import { EnvoyChatBar, EnvoyList, registerEnvoyApp } from "./envoys-app";
 import { registerSettingsApp } from "./settings-app";
 import { SelectionAddToChat } from "./selection-add-to-chat";
 import {
+  briefingsInWindow,
   foldTranscript,
   type BriefingWithHistory,
   type TranscriptMessage,
@@ -55,6 +56,7 @@ import {
   visibleOutboxItems,
   type OutboxItem,
 } from "./outbox";
+import { EndFollower } from "./scroll-follow";
 
 const PANEL_PATH = "sages";
 
@@ -1092,7 +1094,9 @@ function Transcript({
   onLoadEarlier: () => void;
   acolytes: Map<string, Sage>;
 }) {
-  const mentions = useThreadMentions(messages, briefings);
+  // Briefings older than the loaded page wait for it.
+  const windowed = briefingsInWindow(briefings, messages, more);
+  const mentions = useThreadMentions(messages, windowed);
   const visibleMessages =
     hiddenMessageIds && hiddenMessageIds.size > 0
       ? messages.filter(
@@ -1100,7 +1104,7 @@ function Transcript({
             message.kind === "user" || !hiddenMessageIds.has(message.i),
         )
       : messages;
-  const entries = foldTranscript(visibleMessages, briefings);
+  const entries = foldTranscript(visibleMessages, windowed);
   if (entries.length === 0) return null;
   const threadLabels = threadLabelsFrom(mentions);
   return (
@@ -1292,22 +1296,27 @@ function ScrollToEnd({
 }) {
   const own = useRef<HTMLDivElement>(null);
   const ref = areaRef ?? own;
-  const atEnd = useRef(true);
+  const follower = useRef<EndFollower | null>(null);
+  follower.current ??= new EndFollower();
+  const pin = (area: HTMLDivElement) => {
+    area.scrollTop = area.scrollHeight;
+    // The browser clamps it to the end; the clamped value is where it is.
+    follower.current!.pinned(area.scrollTop);
+  };
   useLayoutEffect(() => {
     const area = ref.current;
-    if (area !== null) area.scrollTop = area.scrollHeight;
+    if (area === null) return;
+    follower.current!.rearm();
+    pin(area);
   }, [ref, watch]);
   useEffect(() => {
     // Checked every frame: bb's timeline grows in ways a ResizeObserver on
-    // this area's content does not always see.
+    // this area's content does not always see, and the area itself shrinks
+    // when bars above or the composer below it change.
     let frame = 0;
-    let height = -1;
     const follow = () => {
       const area = ref.current;
-      if (area !== null && area.scrollHeight !== height) {
-        height = area.scrollHeight;
-        if (atEnd.current) area.scrollTop = height;
-      }
+      if (area !== null && follower.current!.resized(area)) pin(area);
       frame = requestAnimationFrame(follow);
     };
     frame = requestAnimationFrame(follow);
@@ -1317,11 +1326,7 @@ function ScrollToEnd({
     <div
       ref={ref}
       className={className}
-      onScroll={(event) => {
-        const area = event.currentTarget;
-        atEnd.current =
-          area.scrollHeight - area.scrollTop - area.clientHeight < 40;
-      }}
+      onScroll={(event) => follower.current!.scrolled(event.currentTarget)}
     >
       <div>{children}</div>
     </div>
