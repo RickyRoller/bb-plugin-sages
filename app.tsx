@@ -46,6 +46,15 @@ import {
   type TranscriptMessage,
 } from "./briefing-contract";
 import { BriefingCard } from "./briefing-card";
+import {
+  STEER_SHOW_DELAY_MS,
+  isSteeringShown,
+  reconcileOutbox,
+  sentPatch,
+  updateOutboxItem,
+  visibleOutboxItems,
+  type OutboxItem,
+} from "./outbox";
 
 const PANEL_PATH = "sages";
 
@@ -1320,7 +1329,7 @@ function ScrollToEnd({
 }
 
 /** A message the user sent that the chat has not logged yet. */
-interface Outgoing {
+interface Outgoing extends OutboxItem {
   requestId: string;
   request: Record<string, unknown> & {
     projectId: string;
@@ -1328,10 +1337,6 @@ interface Outgoing {
   };
   /** What the user sees of it. */
   text: string;
-  /** The chat's size when it was sent. */
-  after: number;
-  /** Why it could not be sent, once it could not. */
-  error: string | null;
 }
 
 const errorText = (cause: unknown) =>
@@ -1434,15 +1439,28 @@ function SageChat({ sageId }: { sageId: string }) {
   // would reflow the page for nothing. A new turn replaces it once loaded.
   const [shown, setShown] = useState<Turn | null>(null);
   const [outgoing, setOutgoing] = useState<Outgoing[]>([]);
-  // A message leaves the outbox once the chat has logged it: one logged
-  // user message from when it was sent on clears the oldest one waiting.
+  // The send's answer comes later than the render that sent it.
+  const shownRef = useRef(shown);
+  shownRef.current = shown;
+  // Held-back steers' timers, by request id; none outlives the chat.
+  const steerTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  useEffect(() => {
+    const timers = steerTimers.current;
+    return () => {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
+  const clearSteerTimer = (requestId: string) => {
+    clearTimeout(steerTimers.current.get(requestId));
+    steerTimers.current.delete(requestId);
+  };
+  // A message leaves the outbox once the chat has logged it.
   useEffect(() => {
     if (outgoing.length === 0) return;
-    const from = Math.min(...outgoing.map((item) => item.after));
-    const logged = history.messages.filter(
-      (message) => message.kind === "user" && message.i >= from,
-    ).length;
-    if (logged > 0) setOutgoing((current) => current.slice(logged));
+    setOutgoing((current) =>
+      reconcileOutbox(current, history.messages, sage?.unsent?.requestId),
+    );
   }, [history.messages]); // eslint-disable-line react-hooks/exhaustive-deps
   const pending: Turn | null =
     sage?.running === true &&
@@ -1471,6 +1489,8 @@ function SageChat({ sageId }: { sageId: string }) {
     );
   }
 
+  const patchItem = (requestId: string, patch: Partial<OutboxItem>) =>
+    setOutgoing((current) => updateOutboxItem(current, requestId, patch));
   const post = (item: Outgoing) => {
     rpc
       .call("sages_send", {
@@ -1478,21 +1498,26 @@ function SageChat({ sageId }: { sageId: string }) {
         request: item.request,
         requestId: item.requestId,
       })
+      .then((result) => {
+        // Steered into the turn on the page, whose ThreadChat already
+        // shows it: the outbox stops showing it too. Anything else shows
+        // as sending now rather than when its hold runs out.
+        clearSteerTimer(item.requestId);
+        patchItem(item.requestId, sentPatch(result, shownRef.current?.threadId));
+      })
       .catch((cause: unknown) => {
         // The server may have it all the same: a retry carries the same
         // id, so it is never sent twice.
-        setOutgoing((current) =>
-          current.map((each) =>
-            each.requestId === item.requestId
-              ? { ...each, error: errorText(cause) }
-              : each,
-          ),
-        );
+        clearSteerTimer(item.requestId);
+        patchItem(item.requestId, { error: errorText(cause), delayed: false });
       });
   };
   // Never throws: the message stays on the page as sending or unsent, and
   // the composer clears, so a slow send is never mistaken for a lost one.
   const sendMessage = async (request: NewThreadRequest) => {
+    // A steer into the turn on the page is held back: ThreadChat usually
+    // draws it first, and it never flashes as sending.
+    const delayed = isSteeringShown(sage, shown?.threadId);
     const item: Outgoing = {
       requestId: crypto.randomUUID(),
       // The request crosses RPC as plain JSON; bb validates it at spawn.
@@ -1500,31 +1525,35 @@ function SageChat({ sageId }: { sageId: string }) {
       text: visibleText(request.input),
       after: sage.stats.messages,
       error: null,
+      landed: false,
+      delayed,
     };
     setOutgoing((current) => [...current, item]);
+    if (delayed) {
+      steerTimers.current.set(
+        item.requestId,
+        setTimeout(() => {
+          steerTimers.current.delete(item.requestId);
+          patchItem(item.requestId, { delayed: false });
+        }, STEER_SHOW_DELAY_MS),
+      );
+    }
     post(item);
   };
   const retry = (item: Outgoing) => {
-    setOutgoing((current) =>
-      current.map((each) =>
-        each.requestId === item.requestId ? { ...each, error: null } : each,
-      ),
-    );
+    patchItem(item.requestId, { error: null, delayed: false });
     post(item);
   };
   const outbox = (
     <Outbox
-      items={outgoing.map((item) =>
-        item.error === null && sage.unsent?.requestId === item.requestId
-          ? { ...item, error: sage.unsent.error }
-          : item,
-      )}
+      items={visibleOutboxItems(outgoing, sage.unsent)}
       onRetry={retry}
-      onDismiss={(item) =>
+      onDismiss={(item) => {
+        clearSteerTimer(item.requestId);
         setOutgoing((current) =>
           current.filter((each) => each.requestId !== item.requestId),
-        )
-      }
+        );
+      }}
     />
   );
   const isAcolyte = sage.parentId !== null;

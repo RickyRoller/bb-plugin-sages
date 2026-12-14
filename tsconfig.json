@@ -38,6 +38,8 @@
     "host.ts",
     "optchat.ts",
     "optchat.test.ts",
+    "outbox.ts",
+    "outbox.test.ts",
     "prompts.ts",
     "app.tsx",
     "components",
