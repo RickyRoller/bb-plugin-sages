@@ -706,7 +706,10 @@ function EnvoyDetails({
     }).finally(() => setRegenerating(false));
   };
   const setLifecycle = (lifecycle: keyof typeof ACTIONS) =>
-    void run(() => rpc.call("envoys_lifecycle", { id: envoy.id, lifecycle }));
+    void run(async () => {
+      await rpc.call("envoys_lifecycle", { id: envoy.id, lifecycle });
+      if (lifecycle === "completed") onClose();
+    });
   const rows: [string, string | undefined, string?][] = envoy.chatId
     ? [["Default project", overview.project]]
     : [

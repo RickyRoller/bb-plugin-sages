@@ -453,3 +453,43 @@ test("the details dialog regenerates the Envoy's name and shows the new title", 
     slot.lifecycle.unmount();
   }
 });
+
+test("marking an Envoy completed closes the details dialog only on success", async () => {
+  const calls = [];
+  const action = app.threadActions.find((entry) => entry.id === "envoy");
+  const slot = renderSlot(
+    { component: makeHeaderActionHarness(action, "thread-1") },
+    {},
+    {
+      sdk,
+      rpc: {
+        envoys_get: () => envoy,
+        envoys_lifecycle: async (input) => {
+          calls.push(input);
+          if (calls.length === 1) throw new Error("Archive failed");
+          return { ...envoy, lifecycle: input.lifecycle };
+        },
+      },
+    },
+  );
+  try {
+    await waitFor(() => assert.ok(slot.queryByText("Envoy")));
+    fireEvent.click(slot.getByText("Envoy"));
+    await waitFor(() => assert.ok(slot.queryByText("Mark completed")));
+    await act(async () => {
+      fireEvent.click(slot.getByText("Mark completed"));
+    });
+    assert.ok(slot.queryByText("Archive failed"));
+    assert.ok(slot.queryByText("Mark completed"), "error keeps dialog open");
+    await act(async () => {
+      fireEvent.click(slot.getByText("Mark completed"));
+    });
+    assert.equal(document.querySelector('[role="dialog"]'), null);
+    assert.deepEqual(calls, [
+      { id: envoy.id, lifecycle: "completed" },
+      { id: envoy.id, lifecycle: "completed" },
+    ]);
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
