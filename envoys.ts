@@ -820,6 +820,24 @@ export async function registerEnvoys(
         if (lane.threadId === threadId) return { envoy, lane };
     return null;
   }
+  /**
+   * The Envoy and lane a thread runs, by its metadata: a lane whose thread it
+   * is (or that has none yet), or an older one-thread Envoy (lane null).
+   */
+  function envoyOfContext(
+    context: PluginAgentConfigurationContext,
+  ): { envoy: Envoy; lane: Lane | null } | null {
+    const envoy = records.get(String(context.pluginMetadata.envoyId ?? ""));
+    if (!envoy) return null;
+    const lane = envoy.lanes.find((each) => each.id === context.pluginMetadata.laneId);
+    if (lane)
+      return lane.threadId === null || lane.threadId === context.thread.id
+        ? { envoy, lane }
+        : null;
+    return !envoy.chatId && (envoy.threadId === null || envoy.threadId === context.thread.id)
+      ? { envoy, lane: null }
+      : null;
+  }
   /** The threads that own an Envoy's work and PRs: its lanes, or its one thread. */
   function owners(envoy: Envoy) {
     return envoy.chatId
@@ -1685,21 +1703,21 @@ export async function registerEnvoys(
     lifecycle,
     /** The rules an Envoy's chat turns follow. */
     chatInstructions: (id: string) => chatInstructionsFor(lastConfig, get(id)),
+    /** The Envoy and lane (null for an older one-thread Envoy) a thread runs, by its metadata. */
+    ofContext: envoyOfContext,
+    /** The Envoy and lane (null for an older one-thread Envoy) a thread is, by thread id. */
+    ofThread: envoyOfThread,
     configure(context: PluginAgentConfigurationContext) {
-      const envoy = records.get(String(context.pluginMetadata.envoyId ?? ""));
-      const lane = envoy?.lanes.find((each) => each.id === context.pluginMetadata.laneId);
-      if (envoy && lane)
-        return lane.threadId === null || lane.threadId === context.thread.id
-          ? { tools: envoy.chatId ? [PR_TOOL, TELL_ENVOY_TOOL] : [PR_TOOL], skills: [], instructions: instructionsFor(lastConfig, envoy, lane) }
-          : { tools: [], skills: [] };
-      return envoy && !envoy.chatId &&
-        (envoy.threadId === null || envoy.threadId === context.thread.id)
-        ? {
-            tools: reporter(lastConfig, envoy) ? [PR_TOOL, REPORT_TOOL] : [PR_TOOL],
-            skills: [],
-            instructions: instructionsFor(lastConfig, envoy),
-          }
-        : { tools: [], skills: [] };
+      const found = envoyOfContext(context);
+      if (!found) return { tools: [], skills: [] };
+      const { envoy, lane } = found;
+      if (lane)
+        return { tools: envoy.chatId ? [PR_TOOL, TELL_ENVOY_TOOL] : [PR_TOOL], skills: [], instructions: instructionsFor(lastConfig, envoy, lane) };
+      return {
+        tools: reporter(lastConfig, envoy) ? [PR_TOOL, REPORT_TOOL] : [PR_TOOL],
+        skills: [],
+        instructions: instructionsFor(lastConfig, envoy),
+      };
     },
     async runCli(argv: string[], ctx: PluginCliContext) {
       try {

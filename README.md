@@ -271,6 +271,11 @@ Open the plugin's settings page. The **Models and handoff** section has:
   summaries and acolyte summaries. If unset, BB's default is used.
 - **Ready-PR handoff specialist**: who an Envoy hands a ready PR to. If none
   is set, attached PRs are only listed.
+- **Feedback inbox**: a sage or acolyte that collects tooling and setup
+  friction. When set, Envoy chats, Envoy lanes and specialist threads get a
+  `report_feedback` tool that appends a `[feedback <kind>]` entry to its chat
+  and marks it unread, without starting a turn. If none is set, or the chosen
+  sage is closed or removed, the tool is not offered.
 - **Envoy badges**: which badge sources show on Envoy rows in the sidebar.
 
 The other settings:

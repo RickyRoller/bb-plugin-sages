@@ -37,6 +37,15 @@ import {
 } from "./mentions.ts";
 import { MissingCli, runDirect, type ModelChoice } from "./harness.ts";
 import {
+  FEEDBACK_DESCRIPTION,
+  FEEDBACK_INSTRUCTIONS,
+  FEEDBACK_TOOL,
+  feedbackParameters,
+  feedbackTarget,
+  formatFeedback,
+  type FeedbackCaller,
+} from "./feedback.ts";
+import {
   COMPACTION_PROMPT,
   HANDOFF_PROMPT,
   ACOLYTE_PROMPT,
@@ -156,6 +165,8 @@ const preferencesSchema = z.object({
   laneModel: summaryModelSchema.default(null),
   /** The specialist started when an Envoy's attached PR is ready; "" for none. */
   readyHandoffSpecialist: z.string().default(""),
+  /** The sage or acolyte report_feedback files into; null leaves the tool off. */
+  feedbackTargetSageId: z.string().nullable().default(null),
   /** Envoy badge sources left off sidebar rows: "issue" or a plugin id. */
   hiddenEnvoyBadges: z.array(z.string().max(200)).max(100).default([]),
 });
@@ -173,6 +184,7 @@ export const rpcContract = defineRpcContract({
       envoyModel: summaryModelSchema.optional(),
       laneModel: summaryModelSchema.optional(),
       readyHandoffSpecialist: z.string().optional(),
+      feedbackTargetSageId: z.string().nullable().optional(),
       hiddenEnvoyBadges: z.array(z.string().max(200)).max(100).optional(),
     }),
     output: preferencesSchema,
@@ -2438,6 +2450,73 @@ export default async function plugin(bb: BbPluginApi) {
         });
       }),
   });
+  /** The feedback inbox, while the one chosen in the settings is an open sage or acolyte. */
+  const activeFeedbackTarget = () =>
+    feedbackTarget(sages, preferences.feedbackTargetSageId);
+  /** Who is calling report_feedback; every lookup is best-effort. */
+  async function feedbackCaller(threadId: string, projectId: string): Promise<FeedbackCaller> {
+    const quiet = <T,>(work: () => Promise<T>) => work().catch(() => null);
+    const [thread, project, turnOf] = await Promise.all([
+      quiet(() => bb.sdk.threads.get({ threadId })),
+      quiet(() => bb.sdk.projects.get({ projectId })),
+      quiet(() => sageOfTurn(threadId)),
+    ]);
+    const caller: FeedbackCaller = {
+      threadId,
+      role: null,
+      title: thread?.title ?? null,
+      project: project?.name ?? null,
+      provider: thread?.providerId ?? null,
+    };
+    const chatEnvoy = turnOf?.envoyId ? envoys.get(turnOf.envoyId) : null;
+    if (chatEnvoy) return { ...caller, role: "envoy", envoy: chatEnvoy.name, title: null };
+    const own = envoys.ofThread(threadId);
+    if (own) return { ...caller, role: "lane", envoy: own.envoy.name, lane: own.lane?.name ?? null };
+    if (thread?.originPluginId !== "specialists") return caller;
+    const metadata = await quiet(() =>
+      bb.sdk.threads.experimental_listPluginMetadata({ pluginId: "specialists", threadIds: [threadId] }),
+    );
+    const name = metadata?.threads[0]?.metadata.specialist;
+    // The lane or Envoy it works for, when one handed it the work.
+    const parentId = thread.parentThreadId;
+    const parent = parentId ? envoys.ofThread(parentId) : null;
+    const parentTurn = parentId && !parent ? await quiet(() => sageOfTurn(parentId)) : null;
+    const parentEnvoy = parentTurn?.envoyId ? envoys.get(parentTurn.envoyId) : null;
+    return {
+      ...caller,
+      role: "specialist",
+      specialist: typeof name === "string" ? name : null,
+      envoy: parent?.envoy.name ?? parentEnvoy?.name ?? null,
+      lane: parent?.lane?.name ?? null,
+    };
+  }
+  bb.agents.registerTool({
+    name: FEEDBACK_TOOL,
+    description: FEEDBACK_DESCRIPTION,
+    instructions: FEEDBACK_INSTRUCTIONS,
+    presentation: {
+      label: { pending: "Reporting feedback", completed: "Reported feedback" },
+    },
+    parameters: feedbackParameters,
+    execute: (input, { threadId, projectId }) =>
+      toolResult(async () => {
+        const unavailable = () =>
+          new Error("No feedback inbox is configured; continue your task without reporting.");
+        if (activeFeedbackTarget() === null) throw unavailable();
+        const entry = formatFeedback(input, await feedbackCaller(threadId, projectId));
+        // Re-read under the inbox's lock: it may have been closed or removed meanwhile.
+        const target = activeFeedbackTarget();
+        if (target === null) throw unavailable();
+        await serial(target.id, async () => {
+          if (activeFeedbackTarget()?.id !== target.id) throw unavailable();
+          // Silent: logged for the sage's next turn, with an unread dot for
+          // the user, and no turn started. An open chat marks itself seen.
+          chatOf(target.id).append("work", entry);
+          await updateSage(target.id, { unread: true });
+        });
+        return `Logged to "${target.name}" feedback inbox. Continue your task.`;
+      }),
+  });
   // A thread is a sage's turn when its metadata names a sage. The metadata
   // is writable by any client; all it unlocks is reading that sage's chat.
   bb.agents.configure((context) => {
@@ -2445,6 +2524,7 @@ export default async function plugin(bb: BbPluginApi) {
       return { tools: [], skills: [] };
     const { sageId } = context.pluginMetadata;
     const sage = sages.find((candidate) => candidate.id === sageId);
+    const feedbackOn = activeFeedbackTarget() !== null;
     // Ordinary threads get the CLI skill so "create a sage/acolyte" finds it;
     // sage turns use their own tools instead.
     if (sage?.envoyId != null) {
@@ -2460,29 +2540,39 @@ export default async function plugin(bb: BbPluginApi) {
           ...(envoy?.reportTo && sages.some((each) => each.id === envoy.reportTo!.sageId)
             ? [REPORT_TOOL]
             : []),
+          ...(feedbackOn ? [FEEDBACK_TOOL] : []),
         ],
         skills: [],
         instructions: envoy ? envoys.chatInstructions(envoy.id) : "",
       };
     }
-    return sage === undefined
-      ? { ...envoys.configure(context), skills: ["sages"] }
-      : {
-          tools:
-            sage.parentId === null
-              ? [
-                  ZOOM_TOOL,
-                  DATE_TOOL,
-                  BRIEFING_TOOL,
-                  HANDOFF_TOOL,
-                  ACOLYTE_TOOL,
-                  MESSAGE_TOOL,
-                  ENVOY_TOOL,
-                ]
-              : [ZOOM_TOOL, DATE_TOOL, BRIEFING_TOOL, HANDOFF_TOOL, ENVOY_TOOL],
-          skills: [],
-          instructions: sageInstructions(sage),
-        };
+    if (sage === undefined) {
+      const own = envoys.configure(context);
+      // Envoy lanes (and older one-thread Envoys) and specialist threads may report.
+      const eligible =
+        envoys.ofContext(context) !== null || context.origin.pluginId === "specialists";
+      return {
+        ...own,
+        tools: [...own.tools, ...(eligible && feedbackOn ? [FEEDBACK_TOOL] : [])],
+        skills: ["sages"],
+      };
+    }
+    return {
+      tools:
+        sage.parentId === null
+          ? [
+              ZOOM_TOOL,
+              DATE_TOOL,
+              BRIEFING_TOOL,
+              HANDOFF_TOOL,
+              ACOLYTE_TOOL,
+              MESSAGE_TOOL,
+              ENVOY_TOOL,
+            ]
+          : [ZOOM_TOOL, DATE_TOOL, BRIEFING_TOOL, HANDOFF_TOOL, ENVOY_TOOL],
+      skills: [],
+      instructions: sageInstructions(sage),
+    };
   });
 
   bb.onDispose(() => {

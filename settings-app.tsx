@@ -8,7 +8,7 @@ import {
   type ExperimentalProviderModelPickerValue as PickerValue,
   type PluginAppBuilder,
 } from "@get-bb/plugin-sdk/app";
-import type { Preferences, rpcContract } from "./server";
+import type { ListedSage, Preferences, rpcContract } from "./server";
 import type { envoyRpcContract, Specialist } from "./envoy-contract";
 import type { badgeRpcContract } from "./sidebar-section";
 import { Button } from "@/components/ui/button";
@@ -44,6 +44,7 @@ function SagesSettings() {
   const [preferences, setPreferences] = useState<Preferences | null>(null);
   const [fallback, setFallback] = useState<PickerValue | null>(null);
   const [specialists, setSpecialists] = useState<Specialist[] | null>(null);
+  const [sages, setSages] = useState<ListedSage[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const report = useCallback((cause: unknown) => {
     setError(cause instanceof Error ? cause.message : String(cause));
@@ -51,6 +52,7 @@ function SagesSettings() {
 
   useEffect(() => {
     rpc.call("sages_preferences").then(setPreferences, report);
+    rpc.call("sages_list", null).then((result) => setSages(result.sages), report);
     envoyRpc
       .call("envoys_specialists")
       .then((result) => setSpecialists(result.specialists), report);
@@ -72,6 +74,17 @@ function SagesSettings() {
   const envoyModel = (preferences.envoyModel as PickerValue | null) ?? fallback;
   const laneModel = (preferences.laneModel as PickerValue | null) ?? fallback;
   const handoff = preferences.readyHandoffSpecialist;
+  const inbox = preferences.feedbackTargetSageId;
+  // Open sages and acolytes; an acolyte names its lead.
+  const inboxes = (sages ?? [])
+    .filter((each) => each.envoyId === null && each.archivedAt === null)
+    .map((each) => {
+      const lead = sages?.find((other) => other.id === each.parentId);
+      return {
+        id: each.id,
+        label: each.parentId === null ? each.name : `${lead?.name ?? "?"} › ${each.name} (acolyte)`,
+      };
+    });
   return (
     <div className="flex flex-col gap-5">
       <div className="space-y-2">
@@ -179,6 +192,30 @@ function SagesSettings() {
           ))}
           {handoff && !specialists?.some((each) => each.name === handoff) ? (
             <option value={handoff}>{handoff} (unavailable)</option>
+          ) : null}
+        </select>
+      </label>
+      <label className="space-y-2 text-sm">
+        <span className="font-medium">Feedback inbox</span>
+        <p className="text-xs text-muted-foreground">
+          With a sage or acolyte chosen, Envoys, their lanes and specialist
+          threads get a report_feedback tool that silently logs friction with
+          the dev setup and tooling into its chat, without starting a turn.
+          With none, the tool is off.
+        </p>
+        <select
+          className={SELECT}
+          value={inbox ?? ""}
+          onChange={(e) => void save({ feedbackTargetSageId: e.target.value || null })}
+        >
+          <option value="">None (tool disabled)</option>
+          {inboxes.map((each) => (
+            <option key={each.id} value={each.id}>
+              {each.label}
+            </option>
+          ))}
+          {inbox && !inboxes.some((each) => each.id === inbox) ? (
+            <option value={inbox}>{inbox} (unavailable)</option>
           ) : null}
         </select>
       </label>
