@@ -1444,6 +1444,8 @@ export default async function plugin(bb: BbPluginApi) {
     /** For a specialist: when it was handed the work, and on what model. */
     startedAt?: number;
     model?: string | null;
+    /** Follow-ups sent while it ran, which may run after it goes idle. */
+    queued?: number;
   }
   const workers = new Map(
     Object.entries(
@@ -1623,9 +1625,18 @@ export default async function plugin(bb: BbPluginApi) {
   ) {
     const worker = workers.get(threadId);
     if (worker === undefined) return;
-    workers.delete(threadId);
+    // A follow-up queued behind this turn runs next: keep tracking the
+    // worker so that turn's report is delivered too.
+    const queued = worker.queued ?? 0;
+    if (queued > 0) {
+      const kept = { ...worker, queued: queued - 1, startedAt: Date.now() };
+      workers.set(threadId, kept);
+      dropIfSettled(threadId, kept);
+    } else {
+      workers.delete(threadId);
+    }
     saveWorkers().catch(() => {});
-    if (worker.startedAt != null) {
+    if (worker.startedAt != null && queued === 0) {
       finished.set(threadId, {
         sageId: worker.sageId,
         threadId,
@@ -1671,6 +1682,22 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }).catch((cause) =>
       bb.log.warn(`could not deliver a specialist report: ${errorText(cause)}`),
+    );
+  }
+  /** Stops tracking a re-armed worker whose follow-up never ran on its own. */
+  function dropIfSettled(threadId: string, kept: Worker) {
+    void (async () => {
+      const [thread, queued] = await Promise.all([
+        bb.sdk.threads.get({ threadId }),
+        bb.sdk.threads.queuedMessages.list({ threadId }),
+      ]);
+      if (thread.status === "active" || queued.length > 0) return;
+      if (workers.get(threadId) !== kept) return;
+      workers.delete(threadId);
+      await saveWorkers();
+      publish();
+    })().catch((cause) =>
+      bb.log.warn(`could not check a specialist's follow-up: ${errorText(cause)}`),
     );
   }
   /** Brings how an Envoy's turn ended to the sage that started it. */
@@ -2001,12 +2028,11 @@ export default async function plugin(bb: BbPluginApi) {
     envoyId: string,
     specialist: string,
     task: string,
-    which: string | undefined,
+    which: string,
+    thread: string | undefined,
   ): Promise<string> {
     const envoy = envoys.get(envoyId);
     if (envoy === null) throw new Error("This Envoy no longer exists");
-    if (which === undefined)
-      throw new Error("Name the lane the specialist works for; the lanes are listed after the view");
     const key = which.toLowerCase();
     const lane =
       envoy.lanes.find((each) => each.id === which) ??
@@ -2023,18 +2049,20 @@ export default async function plugin(bb: BbPluginApi) {
         environmentId: lane.environmentId,
         parentThreadId: lane.threadId,
         requestedBy: `The Envoy "${envoy.name}", for its lane "${lane.name}"`,
+        ...(thread === undefined ? {} : { thread }),
       },
       outputSchema: z.object({ threadId: z.string() }),
     });
     return [
-      `Handed off to ${specialist} in thread ${workerId}, under the lane "${lane.name}" (reference it to the user as @thread:${workerId}).`,
+      `${thread === undefined ? "Handed off" : "Sent the follow-up"} to ${specialist} in thread ${workerId}, under the lane "${lane.name}" (reference it to the user as @thread:${workerId}).`,
       `The lane hears its result, and its report reaches this chat as a message starting "[lane ${lane.name}]". Do not wait for it or do its work meanwhile.`,
+      `For follow-up work for ${specialist}, call sage_handoff again with this lane and \`thread: "${workerId}"\` so it keeps its context.`,
     ].join("\n");
   }
   bb.agents.registerTool({
     name: HANDOFF_TOOL,
     description:
-      'Hand work to a specialist. It runs in its own thread in your workspace and its report reaches this chat as a message starting "[name]". Returns the thread\'s id; never wait for it.',
+      'Hand work to a specialist. It runs in its own thread in your workspace and its report reaches this chat as a message starting "[name]". Returns the thread\'s id; never wait for it. For follow-ups to a specialist you already handed work to, pass its thread.',
     instructions: HANDOFF_PROMPT,
     presentation: {
       label: {
@@ -2058,14 +2086,32 @@ export default async function plugin(bb: BbPluginApi) {
         .min(1)
         .optional()
         .describe(
-          "In an Envoy's chat, required: the lane's name or id. The specialist runs as the lane's child, in its worktree, and the lane hears its result.",
+          "In an Envoy's chat: pass the lane's name or id to hand off for that lane (the specialist runs as the lane's child, in its worktree, and the lane hears its result); omit it for a pre-lane or Envoy-level read-only check, whose report reaches this chat directly.",
+        ),
+      thread: z
+        .string()
+        .trim()
+        .min(1)
+        .optional()
+        .describe(
+          "The id of an existing thread for this specialist: sends the task there as a follow-up so it keeps its context (devices, files, findings) instead of spawning a fresh thread. Omit to start a new thread for unrelated work.",
         ),
     }),
-    execute: ({ specialist, task, lane }, { threadId }) =>
+    execute: ({ specialist, task, lane, thread }, { threadId }) =>
       toolResult(async () => {
         const sage = await sageOfTurn(threadId);
         const sageId = sage.id;
-        if (sage.envoyId !== null) return laneHandoff(sage.envoyId, specialist, task, lane);
+        if (sage.envoyId !== null && lane !== undefined)
+          return laneHandoff(sage.envoyId, specialist, task, lane, thread);
+        if (thread !== undefined) {
+          const owner =
+            workers.get(thread)?.sageId ??
+            (await bb.storage.kv.get<string>(`handoff:${thread}`));
+          if (owner !== sageId)
+            throw new Error(
+              `Thread ${thread} is not a handoff from ${sage.name}. Omit \`thread\` to start a new one.`,
+            );
+        }
         const [turn, known] = await Promise.all([
           bb.sdk.threads.get({ threadId }),
           listSpecialists(),
@@ -2081,7 +2127,11 @@ export default async function plugin(bb: BbPluginApi) {
             task,
             projectId: turn.projectId,
             environmentId: turn.environmentId ?? null,
-            requestedBy: `The sage "${sage.name}" (a long-running chat agent)`,
+            requestedBy:
+              sage.envoyId === null
+                ? `The sage "${sage.name}" (a long-running chat agent)`
+                : `The Envoy "${sage.name}"`,
+            ...(thread === undefined ? {} : { thread }),
           },
           outputSchema: z.object({ threadId: z.string() }),
         });
@@ -2093,12 +2143,19 @@ export default async function plugin(bb: BbPluginApi) {
           specialist,
           startedAt: Date.now(),
           model: listed === undefined ? null : modelLabel(listed),
+          // Still running: the follow-up queues behind its current turn.
+          queued: (workers.get(workerId)?.queued ?? -1) + 1,
         });
+        finished.delete(workerId);
         await saveWorkers();
+        // Owned past its run, so a later follow-up can prove it is ours.
+        if (thread === undefined)
+          await bb.storage.kv.set(`handoff:${workerId}`, sageId);
         publish();
         return [
-          `Handed off to ${specialist} in thread ${workerId} (reference it to the user as @thread:${workerId}).`,
+          `${thread === undefined ? "Handed off" : "Sent the follow-up"} to ${specialist} in thread ${workerId} (reference it to the user as @thread:${workerId}).`,
           `Its report reaches this chat as a message starting "[${specialist}]". Do not wait for it or do its work meanwhile.`,
+          `For follow-up work for ${specialist}, call sage_handoff again with \`thread: "${workerId}"\` so it keeps its context.`,
         ].join("\n");
       }),
   });

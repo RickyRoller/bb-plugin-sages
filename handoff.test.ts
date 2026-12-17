@@ -1,0 +1,227 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  createFakePluginHost,
+  makeThreadResponse,
+} from "@get-bb/plugin-sdk/testing";
+import plugin from "./server.ts";
+
+const now = new Date().toISOString();
+const sage = (id: string, name: string, fields: Record<string, unknown> = {}) => ({
+  id,
+  name,
+  topic: "",
+  instructions: "",
+  createdAt: now,
+  updatedAt: now,
+  ...fields,
+});
+
+/** The sages plugin with sage "s1" (turn "turn-1") and sage "s2" (turn "turn-2"). */
+async function setup(options: { envoy?: boolean } = {}) {
+  let workers = 0;
+  const handoffs: Record<string, unknown>[] = [];
+  /** Worker threads still running or with queued messages; the Envoy's turn is live. */
+  const busy = new Set<string>(options.envoy ? ["turn-e"] : []);
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "sages",
+    experimental_hostEntry: true,
+    sdk: {
+      threads: {
+        getPluginMetadata: async ({ threadId }: { threadId: string }) =>
+          ({ "turn-1": { sageId: "s1" }, "turn-2": { sageId: "s2" }, "turn-e": { sageId: "se" } })[
+            threadId
+          ] ?? {},
+        get: async ({ threadId }: { threadId: string }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: "project-1",
+            environmentId: "env-1",
+            status: busy.has(threadId) ? "active" : "idle",
+          }),
+        list: async () => [],
+        queuedMessages: { list: async () => [] },
+        send: async () => ({}),
+      },
+      plugins: {
+        callRpc: async (args: { method: string; input: any }) => {
+          if (args.method === "specialists_list") return { specialists: [] };
+          if (args.method !== "specialists_handoff") return { ok: true };
+          handoffs.push(args.input);
+          return { threadId: args.input.thread ?? `worker-${++workers}` };
+        },
+      },
+    } as any,
+  });
+  await bb.storage.kv.set("sages", [
+    sage("s1", "Dev", { threadId: "turn-1", running: true }),
+    sage("s2", "Ops", { threadId: "turn-2", running: true }),
+    ...(options.envoy ? [sage("se", "Fix", { envoyId: "envoy-1", threadId: "turn-e", running: true })] : []),
+  ]);
+  if (options.envoy) {
+    const db = bb.storage.database();
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS envoys (id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, data TEXT NOT NULL, launch TEXT NOT NULL)",
+    );
+    db.prepare("INSERT INTO envoys VALUES (?, ?, ?, ?)").run(
+      "envoy-1",
+      "request-1",
+      JSON.stringify({
+        id: "envoy-1",
+        requestId: "request-1",
+        name: "Fix",
+        nameSource: "explicit",
+        directive: "Fix it",
+        projectId: "project-1",
+        threadId: null,
+        environmentId: null,
+        lifecycle: "active",
+        creation: "ready",
+        error: null,
+        issue: null,
+        prs: [],
+        chatId: "se",
+        kind: "chat",
+        lanes: [
+          {
+            id: "lane-1",
+            name: "UI",
+            projectId: "project-1",
+            threadId: "lane-thread",
+            environmentId: "lane-env",
+            creation: "ready",
+            error: null,
+            createdAt: now,
+          },
+        ],
+        result: null,
+        createdAt: now,
+        updatedAt: now,
+      }),
+      "{}",
+    );
+  }
+  await plugin(bb);
+  const handoff = async (input: Record<string, unknown>, threadId = "turn-1") => {
+    const result = await harness.behavior.callAgentTool("sage_handoff", input, { threadId });
+    return typeof result === "string"
+      ? { text: result, isError: false }
+      : { text: (result as any).content[0].text as string, isError: (result as any).isError === true };
+  };
+  const idle = async (threadId: string, text: string) => {
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: threadId, projectId: "project-1" }),
+      lastAssistantText: text,
+    } as any);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  };
+  const reports = (threadId = "turn-1") =>
+    harness.inspection.sdk
+      .callsTo("threads.send")
+      .map((call) => call[0] as any)
+      .filter((sent) => sent.threadId === threadId)
+      .map((sent) => sent.input[1].text as string);
+  return { harness, handoffs, busy, handoff, idle, reports };
+}
+
+test("an Envoy's sage_handoff forwards the lane and thread for a follow-up", async () => {
+  const s = await setup({ envoy: true });
+  try {
+    const result = await s.handoff(
+      { specialist: "device-validator", task: "Screenshot", lane: "UI", thread: "worker-9" },
+      "turn-e",
+    );
+    assert.equal(result.isError, false);
+    assert.match(result.text, /^Sent the follow-up to device-validator in thread worker-9, under the lane "UI"/);
+    assert.match(result.text, /thread: "worker-9"/);
+    assert.equal(s.handoffs.length, 1);
+    assert.equal(s.handoffs[0]!.thread, "worker-9");
+    assert.equal(s.handoffs[0]!.parentThreadId, "lane-thread");
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("an Envoy's sage_handoff without a lane reports straight back to its chat", async () => {
+  const s = await setup({ envoy: true });
+  try {
+    // Another sage's worker, which the Envoy must not follow up.
+    await s.handoff({ specialist: "device-validator", task: "Set up" }, "turn-1");
+    const first = await s.handoff({ specialist: "architect", task: "Assess complexity" }, "turn-e");
+    assert.equal(first.isError, false);
+    assert.match(first.text, /^Handed off to architect in thread worker-2 \(/);
+    assert.match(first.text, /thread: "worker-2"/);
+    assert.equal(s.handoffs[1]!.parentThreadId, undefined);
+    assert.equal(s.handoffs[1]!.requestedBy, 'The Envoy "Fix"');
+    await s.idle("worker-2", "Low complexity");
+    assert.equal(s.reports("turn-e").length, 1);
+    assert.match(s.reports("turn-e")[0]!, /^\[architect\] report \(thread worker-2\):\nLow complexity/);
+
+    const again = await s.handoff({ specialist: "architect", task: "Check X", thread: "worker-2" }, "turn-e");
+    assert.equal(again.isError, false);
+    assert.match(again.text, /^Sent the follow-up to architect in thread worker-2/);
+    assert.equal(s.handoffs.at(-1)!.thread, "worker-2");
+    assert.equal(s.handoffs.at(-1)!.parentThreadId, undefined);
+    await s.idle("worker-2", "X is fine");
+    assert.equal(s.reports("turn-e").length, 2);
+
+    const hijack = await s.handoff({ specialist: "device-validator", task: "Hijack", thread: "worker-1" }, "turn-e");
+    assert.equal(hijack.isError, true);
+    assert.match(hijack.text, /Thread worker-1 is not a handoff from Fix/);
+    assert.equal(s.handoffs.length, 3);
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("a sage's follow-up re-arms its worker, and each turn's report is delivered once", async () => {
+  const s = await setup();
+  try {
+    const first = await s.handoff({ specialist: "device-validator", task: "Set up a device" });
+    assert.match(first.text, /thread: "worker-1"/);
+    await s.idle("worker-1", "Device ready");
+    assert.equal(s.reports().length, 1);
+    assert.match(s.reports()[0]!, /^\[device-validator\] report \(thread worker-1\):\nDevice ready/);
+
+    // Following up after it finished: tracked again, reported again.
+    const again = await s.handoff({ specialist: "device-validator", task: "Screenshot", thread: "worker-1" });
+    assert.equal(again.isError, false);
+    assert.match(again.text, /^Sent the follow-up to device-validator in thread worker-1/);
+    assert.equal(s.handoffs.at(-1)!.thread, "worker-1");
+    assert.equal(s.handoffs.at(-1)!.parentThreadId, undefined);
+    await s.idle("worker-1", "Screenshot taken");
+    assert.equal(s.reports().length, 2);
+    assert.match(s.reports()[1]!, /Screenshot taken/);
+    await s.idle("worker-1", "stray idle");
+    assert.equal(s.reports().length, 2);
+
+    // Following up while it runs: the queued turn is reported too.
+    await s.handoff({ specialist: "device-validator", task: "Step A", thread: "worker-1" });
+    await s.handoff({ specialist: "device-validator", task: "Step B", thread: "worker-1" });
+    await s.handoff({ specialist: "device-validator", task: "Step C", thread: "worker-1" });
+    s.busy.add("worker-1");
+    await s.idle("worker-1", "A done");
+    await s.idle("worker-1", "B done");
+    s.busy.delete("worker-1");
+    await s.idle("worker-1", "C done");
+    await s.idle("worker-1", "stray idle");
+    assert.deepEqual(s.reports().slice(2).map((r) => r.split("\n")[1]), ["A done", "B done", "C done"]);
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("a sage cannot follow up another sage's or an unknown thread", async () => {
+  const s = await setup();
+  try {
+    await s.handoff({ specialist: "device-validator", task: "Set up" }, "turn-2");
+    for (const thread of ["worker-1", "user-thread"]) {
+      const result = await s.handoff({ specialist: "device-validator", task: "Hijack", thread });
+      assert.equal(result.isError, true);
+      assert.match(result.text, new RegExp(`Thread ${thread} is not a handoff from Dev`));
+    }
+    assert.equal(s.handoffs.length, 1);
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
