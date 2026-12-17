@@ -18,7 +18,7 @@ const sage = (id: string, name: string, fields: Record<string, unknown> = {}) =>
 });
 
 /** The sages plugin with sage "s1" (turn "turn-1") and sage "s2" (turn "turn-2"). */
-async function setup(options: { envoy?: boolean } = {}) {
+async function setup(options: { envoy?: boolean; envoyProjectId?: string } = {}) {
   let workers = 0;
   const handoffs: Record<string, unknown>[] = [];
   /** Worker threads still running or with queued messages; the Envoy's turn is live. */
@@ -42,6 +42,13 @@ async function setup(options: { envoy?: boolean } = {}) {
         list: async () => [],
         queuedMessages: { list: async () => [] },
         send: async () => ({}),
+      },
+      projects: {
+        list: async () => [
+          { id: "project-1", name: "Personal", kind: "personal" },
+          { id: "proj_wallet", name: "wallet-base", kind: "project" },
+          { id: "proj_backend", name: "backend-base", kind: "project" },
+        ],
       },
       plugins: {
         callRpc: async (args: { method: string; input: any }) => {
@@ -72,7 +79,7 @@ async function setup(options: { envoy?: boolean } = {}) {
         name: "Fix",
         nameSource: "explicit",
         directive: "Fix it",
-        projectId: "project-1",
+        projectId: options.envoyProjectId ?? "project-1",
         threadId: null,
         environmentId: null,
         lifecycle: "active",
@@ -221,6 +228,69 @@ test("a sage cannot follow up another sage's or an unknown thread", async () => 
       assert.match(result.text, new RegExp(`Thread ${thread} is not a handoff from Dev`));
     }
     assert.equal(s.handoffs.length, 1);
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("an Envoy's lane-less sage_handoff runs in the Envoy's project; project overrides it", async () => {
+  const s = await setup({ envoy: true, envoyProjectId: "proj_wallet" });
+  try {
+    const first = await s.handoff({ specialist: "vera", task: "Assess" }, "turn-e");
+    assert.equal(first.isError, false, first.text);
+    assert.equal(s.handoffs[0]!.projectId, "proj_wallet");
+    assert.equal(s.handoffs[0]!.environmentId, null);
+    assert.equal(s.handoffs[0]!.parentThreadId, undefined);
+
+    const cross = await s.handoff({ specialist: "vera", task: "Check API", project: "Backend-Base" }, "turn-e");
+    assert.equal(cross.isError, false, cross.text);
+    assert.equal(s.handoffs[1]!.projectId, "proj_backend");
+    assert.equal(s.handoffs[1]!.environmentId, null);
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("an Envoy in the chat's own project keeps sharing the chat's workspace", async () => {
+  const s = await setup({ envoy: true });
+  try {
+    await s.handoff({ specialist: "vera", task: "Assess" }, "turn-e");
+    assert.equal(s.handoffs[0]!.projectId, "project-1");
+    assert.equal(s.handoffs[0]!.environmentId, "env-1");
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("a sage's handoff shares its workspace unless project names another", async () => {
+  const s = await setup();
+  try {
+    await s.handoff({ specialist: "vera", task: "Look" });
+    assert.equal(s.handoffs[0]!.projectId, "project-1");
+    assert.equal(s.handoffs[0]!.environmentId, "env-1");
+
+    await s.handoff({ specialist: "vera", task: "Look", project: "proj_wallet" });
+    assert.equal(s.handoffs[1]!.projectId, "proj_wallet");
+    assert.equal(s.handoffs[1]!.environmentId, null);
+
+    const unknown = await s.handoff({ specialist: "vera", task: "Look", project: "nowhere" });
+    assert.equal(unknown.isError, true);
+    assert.match(unknown.text, /No project "nowhere"\. Projects: .*wallet-base \(proj_wallet\)/);
+    assert.equal(s.handoffs.length, 2);
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("project cannot be combined with a lane or a follow-up thread", async () => {
+  const s = await setup({ envoy: true, envoyProjectId: "proj_wallet" });
+  try {
+    for (const extra of [{ lane: "UI" }, { thread: "worker-9" }]) {
+      const result = await s.handoff({ specialist: "vera", task: "X", project: "wallet-base", ...extra }, "turn-e");
+      assert.equal(result.isError, true);
+      assert.match(result.text, /omit project/);
+    }
+    assert.equal(s.handoffs.length, 0);
   } finally {
     await s.harness.lifecycle.dispose();
   }

@@ -72,7 +72,10 @@ and the result you want back. Several specialists can run at once. Always use
 sage_handoff for them, never specialist_handoff, or the report is lost. Tell the
 user which thread is working, as @thread:<id>. For follow-up work for a
 specialist you already handed off to, pass its thread id as thread, so it keeps
-its context (devices, simulators, files, findings) instead of starting over.`;
+its context (devices, simulators, files, findings) instead of starting over.
+For work in another project than your workspace's, pass that project's name as
+project: the specialist runs in its base checkout and does not see your
+uncommitted changes.`;
 
 export const ACOLYTE_PROMPT = `# Acolytes
 
@@ -226,9 +229,10 @@ Lanes hand work to their own specialists. When a lane can't, use sage_handoff
 with that lane: the specialist runs as its child and the lane reports back. For
 follow-ups to that specialist, also pass its thread id as thread. Before
 opening a lane, or for an Envoy-level read-only check (complexity,
-investigation), call sage_handoff without lane: the specialist works in this
-chat's workspace and its report reaches this chat as "[<specialist>] report";
-follow up with its thread, still without lane. A lane that
+investigation), call sage_handoff without lane: the specialist works in the
+Envoy's project's base checkout (pass project for another one) and its report
+reaches this chat as "[<specialist>] report"; follow up with its thread, still
+without lane. A lane that
 ends your turn with no reply is asked once more for you; if it stays
 broken you get "[lane <name>] broke". Replace it with envoy_open_lane and
 replaces: the new lane takes its PRs, and the old one is archived once the new

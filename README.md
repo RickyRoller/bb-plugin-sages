@@ -94,11 +94,13 @@ A sage has these tools:
 
 - `sage_zoom(id, n)` opens a line of its view, down to the original message.
 - `sage_date(id)` reads when a message was sent.
-- `sage_handoff(specialist, task, thread?)` hands work to a specialist. The
-  specialist runs in its own thread, and its last message comes back to the
-  chat as `[name] report …`. Passing an earlier handoff's `thread` sends a
-  follow-up there instead, so the specialist keeps its context; a sage can only
-  follow up its own handoffs.
+- `sage_handoff(specialist, task, thread?, project?)` hands work to a
+  specialist. The specialist runs in its own thread, and its last message comes
+  back to the chat as `[name] report …`. Passing an earlier handoff's `thread`
+  sends a follow-up there instead, so the specialist keeps its context; a sage
+  can only follow up its own handoffs. Passing `project` (an id or name,
+  case-insensitive) runs a new handoff in that project's base checkout instead
+  of the sage's workspace; it cannot be combined with `thread` or `lane`.
 - `sage_acolyte(name, focus, brief?)` opens an acolyte. A sage only uses it
   when you ask for one.
 - `sage_message_acolyte(acolyte, message, round?)` sends an acolyte work or a
@@ -162,7 +164,9 @@ takes over the PRs and their watchers, and the old lane is archived once the
 new one reports. When a lane can't hand off a specialist itself, the chat can,
 with `sage_handoff` and the lane's name. The specialist then runs under that lane.
 Without a lane (say, a read-only complexity check before opening one), the
-specialist works in the chat's workspace and reports straight back to the chat.
+specialist works in the Envoy's project's base checkout (the chat's own
+workspace is the empty personal one), or in the project named by `project`, and
+reports straight back to the chat.
 
 **Lanes.** An ordinary BB agent runs each lane, and it hands work to
 specialists when their role fits. A lane opens PRs as drafts and attaches them with `envoy_attach_pr` (or

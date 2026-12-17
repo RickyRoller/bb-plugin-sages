@@ -2059,10 +2059,25 @@ export default async function plugin(bb: BbPluginApi) {
       `For follow-up work for ${specialist}, call sage_handoff again with this lane and \`thread: "${workerId}"\` so it keeps its context.`,
     ].join("\n");
   }
+  /** A project by id or unambiguous name (case-insensitive), personal included. */
+  async function resolveProject(raw: string) {
+    const projects = await bb.sdk.projects.list({ includePersonal: true });
+    const exact = projects.find((each) => each.id === raw);
+    if (exact) return exact;
+    const key = raw.toLowerCase();
+    const named = projects.filter((each) => each.name.toLowerCase() === key);
+    if (named.length === 1) return named[0]!;
+    const listed = projects.map((each) => `${each.name} (${each.id})`).join(", ");
+    throw new Error(
+      named.length > 1
+        ? `More than one project is named "${raw}". Use its id: ${listed}`
+        : `No project "${raw}". Projects: ${listed}`,
+    );
+  }
   bb.agents.registerTool({
     name: HANDOFF_TOOL,
     description:
-      'Hand work to a specialist. It runs in its own thread in your workspace and its report reaches this chat as a message starting "[name]". Returns the thread\'s id; never wait for it. For follow-ups to a specialist you already handed work to, pass its thread.',
+      'Hand work to a specialist. It runs in its own thread in your workspace (or another project\'s base checkout) and its report reaches this chat as a message starting "[name]". Returns the thread\'s id; never wait for it. For follow-ups to a specialist you already handed work to, pass its thread.',
     instructions: HANDOFF_PROMPT,
     presentation: {
       label: {
@@ -2096,11 +2111,23 @@ export default async function plugin(bb: BbPluginApi) {
         .describe(
           "The id of an existing thread for this specialist: sends the task there as a follow-up so it keeps its context (devices, files, findings) instead of spawning a fresh thread. Omit to start a new thread for unrelated work.",
         ),
+      project: z
+        .string()
+        .trim()
+        .min(1)
+        .optional()
+        .describe(
+          "A project id or name (case-insensitive) to run the specialist in, in that project's base checkout, when the work is in another project than your workspace's. An Envoy's chat without a lane defaults to the Envoy's project. Cannot be combined with lane or thread.",
+        ),
     }),
-    execute: ({ specialist, task, lane, thread }, { threadId }) =>
+    execute: ({ specialist, task, lane, thread, project }, { threadId }) =>
       toolResult(async () => {
         const sage = await sageOfTurn(threadId);
         const sageId = sage.id;
+        if (project !== undefined && (lane !== undefined || thread !== undefined))
+          throw new Error(
+            "A lane or follow-up thread already has its workspace: omit project, or omit lane and thread to start a new handoff in that project.",
+          );
         if (sage.envoyId !== null && lane !== undefined)
           return laneHandoff(sage.envoyId, specialist, task, lane, thread);
         if (thread !== undefined) {
@@ -2112,10 +2139,21 @@ export default async function plugin(bb: BbPluginApi) {
               `Thread ${thread} is not a handoff from ${sage.name}. Omit \`thread\` to start a new one.`,
             );
         }
-        const [turn, known] = await Promise.all([
+        const [turn, known, target] = await Promise.all([
           bb.sdk.threads.get({ threadId }),
           listSpecialists(),
+          project === undefined ? null : resolveProject(project),
         ]);
+        // An Envoy's chat runs in the personal workspace, which has none of
+        // the task's code: a new lane-less handoff runs in the Envoy's
+        // project's base checkout instead.
+        const envoy =
+          target === null && thread === undefined && sage.envoyId !== null
+            ? envoys.get(sage.envoyId)
+            : null;
+        const projectId = target?.id ?? envoy?.projectId ?? turn.projectId;
+        const environmentId =
+          projectId === turn.projectId ? (turn.environmentId ?? null) : null;
         // No parent thread: bb would report the result to this turn's
         // thread, which a later message may have replaced. The report is
         // delivered to the sage's chat instead.
@@ -2125,8 +2163,8 @@ export default async function plugin(bb: BbPluginApi) {
           input: {
             specialist,
             task,
-            projectId: turn.projectId,
-            environmentId: turn.environmentId ?? null,
+            projectId,
+            environmentId,
             requestedBy:
               sage.envoyId === null
                 ? `The sage "${sage.name}" (a long-running chat agent)`
@@ -2334,19 +2372,9 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     execute: ({ task, project, name, issueUrl, requestId }, { threadId }) =>
       toolResult(async () => {
-        let projectId = (await bb.sdk.threads.get({ threadId })).projectId;
-        if (project) {
-          const projects = await bb.sdk.projects.list({ includePersonal: true });
-          const key = project.toLowerCase();
-          const match =
-            projects.find((each) => each.id === project) ??
-            projects.find((each) => each.name.toLowerCase() === key);
-          if (match === undefined)
-            throw new Error(
-              `No project "${project}". Projects: ${projects.map((each) => `${each.name} (${each.id})`).join(", ")}`,
-            );
-          projectId = match.id;
-        }
+        const projectId = project
+          ? (await resolveProject(project)).id
+          : (await bb.sdk.threads.get({ threadId })).projectId;
         const sage = await sageOfTurn(threadId);
         const envoy = await envoys.createTask({
           reportTo: { sageId: sage.id, name: sage.name },
