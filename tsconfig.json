@@ -44,6 +44,8 @@
     "scroll-follow.test.ts",
     "prompts.ts",
     "app.tsx",
+    "navigation.ts",
+    "specialists-line.tsx",
     "components",
     "lib",
     "hooks",
