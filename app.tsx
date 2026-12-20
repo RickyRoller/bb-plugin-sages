@@ -38,6 +38,10 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { EnvoyChatBar, EnvoyList, registerEnvoyApp } from "./envoys-app";
+import {
+  registerExtensionSlots,
+  SageHeaderExtensionSlot,
+} from "./extensions";
 import { registerSettingsApp } from "./settings-app";
 import { SelectionAddToChat } from "./selection-add-to-chat";
 import {
@@ -1548,6 +1552,13 @@ function SageChat({ sageId }: { sageId: string }) {
             Stop
           </Button>
         ) : null}
+        <SageHeaderExtensionSlot
+          sageId={sage.id}
+          sageName={sage.name}
+          projectId={sage.projectId ?? seeds.projectId ?? null}
+          isAcolyte={isAcolyte}
+          isEnvoy={sage.envoyId != null}
+        />
         {sage.envoyId != null ? null : <>
         {isAcolyte && sage.archivedAt === null && !sage.closing ? (
           <Button
@@ -1792,4 +1803,5 @@ export default definePluginApp((app) => {
     path: PANEL_PATH,
     component: SagesPage,
   });
+  registerExtensionSlots(app);
 });

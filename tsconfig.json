@@ -34,6 +34,7 @@
     "harness.test.ts",
     "envoy-contract.ts",
     "envoys-app.tsx",
+    "extensions.tsx",
     "envoys.test.ts",
     "host.ts",
     "optchat.ts",
