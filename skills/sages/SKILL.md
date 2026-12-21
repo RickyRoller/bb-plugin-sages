@@ -103,8 +103,10 @@ must open as drafts. Never mark ready without the user's explicit request. The E
 owns its PR end to end: when a Ready-PR handoff specialist is chosen in the Sages
 settings, attaching a PR creates a watcher automation owned by the Envoy
 (`Envoy PR watcher: <url>`). Once the PR is marked ready, the watcher messages the
-Envoy with `[PR ready] …` and deletes itself, and the Envoy hands the PR off itself
-with `specialist_handoff`. Do not hand off for it. With no specialist chosen, attached
+Envoy with `[PR ready] …`. The Envoy hands off once with `specialist_handoff`.
+The watcher sends `[PR update]` directly to that specialist for new comments,
+reviews and failed checks, or to the lane if the specialist is unavailable.
+It stops on merge or close. Do not hand off for the Envoy. With no specialist chosen, attached
 PRs get no watcher. `gh` must be installed and authenticated on the BB server's machine.
 
 Parking, completing, cancelling, or archiving an Envoy deletes its watchers; resuming

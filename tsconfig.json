@@ -36,6 +36,8 @@
     "envoys-app.tsx",
     "extensions.tsx",
     "envoys.test.ts",
+    "pr-watcher.ts",
+    "pr-watcher.test.ts",
     "host.ts",
     "optchat.ts",
     "optchat.test.ts",

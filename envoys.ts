@@ -6,6 +6,7 @@ import type {
   PluginCliContext,
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { UPDATE_MARKER, WATCHER_SCRIPT } from "./pr-watcher.ts";
 import {
   createSchema,
   envoySchema,
@@ -42,22 +43,7 @@ const WATCHER_PREFIX = "Envoy PR watcher: ";
  */
 export const LIFECYCLE_METHOD = "envoy-lifecycle.v1.changed";
 const LISTENER_TIMEOUT_MS = 3_000;
-/** Starts the notice a watcher sends, so it reaches a completed Envoy. */
 const READY_MARKER = "[PR ready]";
-/**
- * The watcher automation's script. BB runs it with a bare PATH, so it takes
- * the user's shell PATH for gh, and BB's own variables for bb and its id.
- */
-export const WATCHER_SCRIPT = `PATH="$("\${SHELL:-/bin/sh}" -ilc 'printf "\\n%s" "$PATH"' 2>/dev/null | tail -n 1):$PATH"
-bb="\${BB_CLI:-bb}"
-remove() { "$bb" automation delete "$BB_AUTOMATION_ID" --project "$BB_PROJECT_ID" --yes >/dev/null; }
-state=$(gh pr view "$PR_URL" --json state,isDraft --jq 'if .state != "OPEN" then "closed" elif .isDraft then "draft" else "ready" end') || exit 1
-case "$state" in
-  draft) exit 0 ;;
-  closed) remove ;;
-  ready) "$bb" thread tell "$ENVOY_THREAD" "$NOTICE" && remove ;;
-esac
-`;
 export const ENVOY_USAGE = [
   "Usage:",
   "  bb sages envoy list [--json]",
@@ -200,7 +186,11 @@ function policy(handoff: string, role = "You are an Envoy: complete the user's b
   return `${role} Delegate work to available specialists when their role fits; specialist_handoff creates a child in this workspace, so brief it with the goal, ownership, constraints and verification. Keep the user informed and report results and verification in this thread. Do not claim task completion from an idle agent or CI alone.
 All pull requests you open must be DRAFT (gh pr create --draft). Immediately after opening a PR, call envoy_attach_pr with its exact GitHub URL; also attach an existing PR only when it belongs to this task. Never mark a PR ready unless the user explicitly asks. ${
     handoff
-      ? `Attaching a PR also sets up a watcher automation you own, which checks it every few minutes. Once the PR is marked ready (by you on request, or by the user on GitHub), the watcher sends you a message starting "[PR ready]" and removes itself. Then hand the PR off with specialist_handoff to the ${handoff} specialist for review and CI follow-up: give it the PR URL and head commit, what the change does and why, the checks you ran and their results, and anything reviewers should know. It has its own instructions for the follow-up, so don't repeat or prescribe them. Hand off once per PR, only after that message.`
+      ? `On "${READY_MARKER}", hand the PR off with specialist_handoff to the ${handoff} specialist once. ` +
+        `Give it the PR URL and head commit, the change and why, check results, and reviewer context. ` +
+        `It has its own follow-up instructions. The watcher keeps monitoring comments, reviews and ` +
+        `failed CI and wakes that thread directly. If you receive "${UPDATE_MARKER}" instead, ` +
+        `forward it or restore the handoff.`
       : "No ready-PR handoff specialist is configured, so attached PRs are not watched; report when a PR is ready."
   } Envoy delegation is authorized within this task.`;
 }
@@ -1136,11 +1126,8 @@ export async function registerEnvoys(
     });
   }
   // --- PR watchers ---
-  // An Envoy's PR is watched by a BB script automation the Envoy owns
-  // (created from its thread, named for the PR). It tells the Envoy once the
-  // PR is marked ready, so the Envoy hands it off, then deletes itself. The
-  // plugin only creates watchers at attach and removes them when the Envoy
-  // stops: parked, cancelled or archived, or the PR detached.
+  // Only the automation knows its storage directory; unwatch removes it via RPC
+  // without reaching into another plugin's files.
 
   type Owner = { threadId: string; projectId: string };
   /** Lists the watchers a thread owns, optionally for one PR. */
@@ -1194,11 +1181,12 @@ export async function registerEnvoys(
         execution: {
           mode: "script",
           script: WATCHER_SCRIPT,
-          interpreter: "bash",
+          interpreter: "node",
           timeoutMs: 60_000,
           env: {
             PR_URL: url,
             ENVOY_THREAD: owner.threadId,
+            HANDOFF_SPECIALIST: handoffSpecialist,
             NOTICE: `${READY_MARKER} ${url} is marked ready for review. Hand it off to the ${handoffSpecialist} specialist now with specialist_handoff, as your instructions describe.`,
           },
           workingDirectory: { type: "automation-storage" },
@@ -1322,7 +1310,11 @@ export async function registerEnvoys(
       const pr = updated.prs.find((p) => p.url === githubPr(url).url)!;
       const { handoffSpecialist } = await read();
       const watched = (await watchersOf({ threadId, projectId: found.lane?.projectId ?? found.envoy.projectId }, pr.url)).length > 0;
-      return `Attached ${pr.url}. ${watched ? `A watcher automation you own checks it every 2 minutes: once you or the user marks it ready, you get a message starting "${READY_MARKER}" telling you to hand it off to ${handoffSpecialist}.` : handoffSpecialist ? "It is not watched until this Envoy is resumed." : "No ready-PR handoff specialist is configured, so it is not watched."}`;
+      const attached = `Attached ${pr.url}. `;
+      if (watched) return attached + `On "${READY_MARKER}", hand off once to ${handoffSpecialist}. ` +
+        `The watcher then wakes that thread directly for new comments, reviews and failed CI.`;
+      return attached + (handoffSpecialist ? "It is not watched until this Envoy is resumed."
+        : "No ready-PR handoff specialist is configured, so it is not watched.");
     },
   });
   bb.agents.registerTool({
@@ -1509,6 +1501,7 @@ export async function registerEnvoys(
       const fromUser =
         context.initiator === "user" &&
         !text.startsWith(READY_MARKER) &&
+        !text.startsWith(UPDATE_MARKER) &&
         !fromEnvoy(text);
       if (fromUser) userTurns.add(context.thread.id);
       else if (context.attempt === "start-turn")

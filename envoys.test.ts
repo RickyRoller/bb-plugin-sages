@@ -6,7 +6,7 @@ import {
   makePluginAgentConfigurationContext,
   makeMessageDispatchHookContext,
 } from "@get-bb/plugin-sdk/testing";
-import { registerEnvoys, WATCHER_SCRIPT, type EnvoyConfig } from "./envoys.ts";
+import { registerEnvoys, type EnvoyConfig } from "./envoys.ts";
 import { githubPr, issueLink, type Envoy } from "./envoy-contract.ts";
 
 const specialist = {
@@ -371,6 +371,8 @@ test("attaching a PR creates one watcher the Envoy owns, and detaching removes i
     assert.equal(watcher.input.origin, "agent");
     assert.equal(watcher.input.trigger.triggerType, "schedule");
     assert.equal(watcher.input.execution.mode, "script");
+    assert.equal(watcher.input.execution.interpreter, "node");
+    assert.equal(watcher.input.execution.env.HANDOFF_SPECIALIST, "ready-pr");
     assert.equal(watcher.input.execution.env.PR_URL, url);
     assert.equal(watcher.input.execution.env.ENVOY_THREAD, envoy.threadId);
     assert.match(watcher.input.execution.env.NOTICE, /^\[PR ready\] .* Hand it off to the ready-pr specialist/);
@@ -822,6 +824,7 @@ test("an Envoy reports to its sage only when it needs a decision and the user is
       s.reports.map((r) => r.outcome),
       ["needs a decision", "needs a decision"],
     );
+    await dispatch("[PR update] new review", "user");
 
     // A failure is reported only when the user wasn't in the turn.
     await s.harness.behavior.emitThreadEvent("thread.failed", {
@@ -935,61 +938,6 @@ test("the permission setting applies unless the composer chose one explicitly", 
     await s.harness.lifecycle.dispose();
   }
 });
-
-test("the watcher script tells the Envoy once its PR is ready, then removes itself", async () => {
-  const { mkdtemp, writeFile, chmod, readFile, rm } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { execFile } = await import("node:child_process");
-  const dir = await mkdtemp(join(tmpdir(), "envoy-watcher-"));
-  try {
-    const log = join(dir, "bb.log");
-    // A shell whose PATH holds the fake gh, as the user's shell would.
-    await writeFile(join(dir, "shell"), `#!/bin/sh\nprintf '\\n%s' "${dir}:/usr/bin:/bin"\n`);
-    await writeFile(
-      join(dir, "gh"),
-      `#!/bin/sh\ncase "$PR_STATE" in draft) echo draft;; ready) echo ready;; *) echo closed;; esac\n`,
-    );
-    await writeFile(join(dir, "bb"), `#!/bin/sh\necho "$*" >> "${log}"\n`);
-    for (const file of ["shell", "gh", "bb"]) await chmod(join(dir, file), 0o755);
-    const run = (state: string) =>
-      new Promise<void>((resolve, reject) =>
-        execFile(
-          "/bin/bash",
-          ["-c", WATCHER_SCRIPT],
-          {
-            env: {
-              PATH: "/usr/bin:/bin",
-              SHELL: join(dir, "shell"),
-              BB_CLI: join(dir, "bb"),
-              BB_AUTOMATION_ID: "auto-1",
-              BB_PROJECT_ID: "project-1",
-              PR_URL: "https://github.com/owner/repo/pull/123",
-              ENVOY_THREAD: "thread-1",
-              NOTICE: "[PR ready] go",
-              PR_STATE: state,
-            },
-          },
-          (error) => (error ? reject(error) : resolve()),
-        ),
-      );
-    const calls = async () =>
-      (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean);
-    await run("draft");
-    assert.deepEqual(await calls(), []);
-    await run("ready");
-    assert.deepEqual(await calls(), [
-      "thread tell thread-1 [PR ready] go",
-      "automation delete auto-1 --project project-1 --yes",
-    ]);
-    await rm(log);
-    await run("closed");
-    assert.deepEqual(await calls(), ["automation delete auto-1 --project project-1 --yes"]);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
 
 test("a cancelled Envoy without a thread must not stop unrelated root threads", async () => {
   const s = await setup({ spawnError: new Error("Response lost") });
