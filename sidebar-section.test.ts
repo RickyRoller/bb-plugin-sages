@@ -304,3 +304,82 @@ test("chatStatus reports working while active specialists are running", () => {
     "unread",
   );
 });
+
+test("sages section exposes hideable links, New sage action, and sidebar-section.v1.setHidden", async () => {
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "sages",
+    sdk: { plugins: { experimental_discoverRpc: async () => [] } },
+  });
+  let hiddenIds: string[] = ["sage-2"];
+  registerSidebarSection(bb, {
+    sages: () => [
+      {
+        id: "sage-1",
+        name: "Dev Tooling",
+        parentId: null,
+        hidden: hiddenIds.includes("sage-1"),
+        running: false,
+        unread: false,
+        error: null,
+      },
+      {
+        id: "sage-2",
+        name: "Design",
+        parentId: null,
+        hidden: hiddenIds.includes("sage-2"),
+        running: false,
+        unread: false,
+        error: null,
+      },
+    ],
+    chat: () => undefined,
+    reorderSages: async (ids) => ids,
+    setHiddenSages: async (ids) => {
+      hiddenIds = ids;
+      return hiddenIds;
+    },
+    envoys: () => [],
+    hiddenBadges: () => [],
+  });
+
+  const before = (await harness.behavior.callRpc("sidebar-section.v1.get", {
+    threadIds: [],
+  })) as {
+    sections: Array<{
+      id: string;
+      hideable: boolean;
+      actions: Array<{ label: string; path: string; icon: string | null }>;
+      links: Array<{ id: string; hidden: boolean }>;
+    }>;
+  };
+  const sagesSection = before.sections.find((s) => s.id === "sages")!;
+  assert.equal(sagesSection.hideable, true);
+  assert.deepEqual(sagesSection.actions, [
+    { label: "New sage", path: "/plugins/sages/sages", icon: "Plus" },
+  ]);
+  assert.deepEqual(
+    sagesSection.links.map((l) => [l.id, l.hidden]),
+    [
+      ["sage-1", false],
+      ["sage-2", true],
+    ],
+  );
+
+  const updated = (await harness.behavior.callRpc(
+    "sidebar-section.v1.setHidden",
+    {
+      sectionId: "sages",
+      hiddenIds: ["sage-1"],
+    },
+  )) as { hiddenIds: string[] };
+  assert.deepEqual(updated.hiddenIds, ["sage-1"]);
+
+  await assert.rejects(
+    () =>
+      harness.behavior.callRpc("sidebar-section.v1.setHidden", {
+        sectionId: "envoys",
+        hiddenIds: [],
+      }),
+    /Only sages can be hidden/,
+  );
+});

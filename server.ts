@@ -92,6 +92,8 @@ const sageSchema = z.object({
   envoyId: z.string().nullable().default(null),
   /** When the acolyte was closed; it is kept, read-only, until reopened. */
   archivedAt: z.string().nullable().default(null),
+  /** Hidden from the sidebar thread details list without closing the sage. */
+  hidden: z.boolean().default(false),
   /** Whether the acolyte's closing summary is being written. */
   closing: z.boolean().default(false),
   /** A message the user sent that could not be sent, by its request id. */
@@ -214,6 +216,7 @@ export const rpcContract = defineRpcContract({
       instructions: instructionsInput.optional(),
       envoyInstructions: envoyInstructionsInput.optional(),
       projectId: z.string().nullable().optional(),
+      hidden: z.boolean().optional(),
     }),
     output: sageSchema,
   },
@@ -589,15 +592,18 @@ export default async function plugin(bb: BbPluginApi) {
   /** What the sidebar's Sages section shows, to tell when it needs news. */
   const sidebarView = (list: Sage[]) =>
     JSON.stringify(
-      list.map(({ id, name, parentId, archivedAt, running, unread, error }) => [
-        id,
-        name,
-        parentId,
-        archivedAt,
-        running,
-        unread,
-        error !== null,
-      ]),
+      list.map(
+        ({ id, name, parentId, archivedAt, hidden, running, unread, error }) => [
+          id,
+          name,
+          parentId,
+          archivedAt,
+          hidden,
+          running,
+          unread,
+          error !== null,
+        ],
+      ),
     );
   async function writeSages(next: Sage[]): Promise<void> {
     const shown = sidebarView(sages);
@@ -1838,6 +1844,26 @@ export default async function plugin(bb: BbPluginApi) {
     return ordered.map((sage) => sage.id);
   }
 
+  /** Sets which top-level sages are hidden from the sidebar. */
+  async function setHiddenSages(hiddenIds: string[]): Promise<string[]> {
+    const hiddenSet = new Set(hiddenIds);
+    const now = new Date().toISOString();
+    let changed = false;
+    const next = sages.map((sage) => {
+      if (sage.envoyId !== null || sage.parentId !== null) return sage;
+      const hidden = hiddenSet.has(sage.id);
+      if (sage.hidden === hidden) return sage;
+      changed = true;
+      return { ...sage, hidden, updatedAt: now };
+    });
+    if (changed) await writeSages(next);
+    return sages
+      .filter(
+        (sage) => sage.envoyId === null && sage.parentId === null && sage.hidden,
+      )
+      .map((sage) => sage.id);
+  }
+
   bb.ui.registerMentionProvider({
     id: "sage",
     label: "Sages",
@@ -1878,6 +1904,7 @@ export default async function plugin(bb: BbPluginApi) {
       return sage === undefined ? undefined : withSpecialistActivity(sage);
     },
     reorderSages,
+    setHiddenSages,
     envoys: () => envoys.list(),
     hiddenBadges: () => preferences.hiddenEnvoyBadges,
   });

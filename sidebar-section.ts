@@ -58,8 +58,20 @@ export const sidebarSectionContract = defineRpcContract({
           title: z.string(),
           order: z.number(),
           reorderable: z.boolean(),
+          hideable: z.boolean(),
+          actions: z.array(
+            z.object({
+              label: z.string(),
+              path: z.string(),
+              icon: z.string().nullable(),
+            }),
+          ),
           links: z.array(
-            z.object({ ...linkBase, children: z.array(z.object(linkBase)) }),
+            z.object({
+              ...linkBase,
+              hidden: z.boolean(),
+              children: z.array(z.object(linkBase)),
+            }),
           ),
           threads: z.array(
             z.object({
@@ -101,6 +113,15 @@ export const sidebarSectionContract = defineRpcContract({
       ids: z.array(z.string()).max(1000),
     }),
     output: z.object({ ids: z.array(z.string()) }),
+  },
+  "sidebar-section.v1.setHidden": {
+    experimental_description:
+      "Sets which top-level links in a section are hidden from the sidebar.",
+    input: z.object({
+      sectionId: z.string(),
+      hiddenIds: z.array(z.string()).max(1000),
+    }),
+    output: z.object({ hiddenIds: z.array(z.string()) }),
   },
 });
 
@@ -146,6 +167,7 @@ type ListedSage = {
   name: string;
   parentId: string | null;
   archivedAt?: string | null;
+  hidden?: boolean;
   running: boolean;
   hasActiveSpecialists?: boolean;
   unread: boolean;
@@ -167,6 +189,7 @@ export function registerSidebarSection(
     /** A chat by its sage id, such as an Envoy's. */
     chat: (id: string) => ListedSage | undefined;
     reorderSages: (ids: string[]) => Promise<string[]>;
+    setHiddenSages?: (ids: string[]) => Promise<string[]>;
     envoys: () => Iterable<Envoy>;
     hiddenBadges: () => readonly string[];
     activityThrottleMs?: number;
@@ -330,12 +353,21 @@ export function registerSidebarSection(
               title: "Sages",
               order: 0,
               reorderable: true,
+              hideable: true,
+              actions: [
+                {
+                  label: "New sage",
+                  path: "/plugins/sages/sages",
+                  icon: "Plus",
+                },
+              ],
               threads: [],
               groups: [],
               links: sages
                 .filter((sage) => sage.parentId == null)
                 .map((sage) => ({
                   ...link(sage, "sages/sage"),
+                  hidden: Boolean(sage.hidden),
                   children: sages
                     .filter(
                       (acolyte) =>
@@ -350,6 +382,8 @@ export function registerSidebarSection(
               title: "Envoys",
               order: 1,
               reorderable: false,
+              hideable: false,
+              actions: [],
               links: [],
               groups: chats.map((envoy) => ({
                 id: envoy.id,
@@ -393,6 +427,12 @@ export function registerSidebarSection(
       "sidebar-section.v1.reorder": async ({ sectionId, ids }) => {
         if (sectionId !== "sages") throw new Error("Only sages can be reordered");
         return { ids: await deps.reorderSages(ids) };
+      },
+      "sidebar-section.v1.setHidden": async ({ sectionId, hiddenIds }) => {
+        if (sectionId !== "sages") throw new Error("Only sages can be hidden");
+        if (!deps.setHiddenSages)
+          throw new Error("Hiding sages is not supported");
+        return { hiddenIds: await deps.setHiddenSages(hiddenIds) };
       },
     },
     {

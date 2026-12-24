@@ -319,8 +319,15 @@ function SageList() {
                   >
                     <Icon name="sages/sage" className="size-4 shrink-0" />
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate font-medium">
-                        {sage.name}
+                      <span className="flex items-center gap-2">
+                        <span className="truncate font-medium">
+                          {sage.name}
+                        </span>
+                        {sage.hidden ? (
+                          <span className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground">
+                            Hidden
+                          </span>
+                        ) : null}
                       </span>
                       {subtitle(sage, projects) === "" ? null : (
                         <span className="block truncate text-muted-foreground">
