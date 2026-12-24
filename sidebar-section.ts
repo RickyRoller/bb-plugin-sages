@@ -60,11 +60,18 @@ export const sidebarSectionContract = defineRpcContract({
           reorderable: z.boolean(),
           hideable: z.boolean(),
           actions: z.array(
-            z.object({
-              label: z.string(),
-              path: z.string(),
-              icon: z.string().nullable(),
-            }),
+            z.union([
+              z.object({
+                label: z.string(),
+                path: z.string(),
+                icon: z.string().nullable(),
+              }),
+              z.object({
+                label: z.string(),
+                event: z.string(),
+                icon: z.string().nullable(),
+              }),
+            ]),
           ),
           links: z.array(
             z.object({
@@ -383,7 +390,13 @@ export function registerSidebarSection(
               order: 1,
               reorderable: false,
               hideable: false,
-              actions: [],
+              actions: [
+                {
+                  label: "New Envoy",
+                  event: "sages:new-envoy",
+                  icon: "Plus",
+                },
+              ],
               links: [],
               groups: chats.map((envoy) => ({
                 id: envoy.id,

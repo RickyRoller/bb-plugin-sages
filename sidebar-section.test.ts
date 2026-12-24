@@ -235,6 +235,13 @@ test("an Envoy with a chat heads its lanes; each lane gets its own workspace bad
     threadIds: ["thread-a", "lane-1", "lane-3"],
   })) as any;
   const envoys = sections.find((each: any) => each.id === "envoys");
+  const sages = sections.find((section: { id: string }) => section.id === "sages");
+  assert.deepEqual(sages.actions, [
+    { label: "New sage", path: "/plugins/sages/sages", icon: "Plus" },
+  ]);
+  assert.deepEqual(envoys.actions, [
+    { label: "New Envoy", event: "sages:new-envoy", icon: "Plus" },
+  ]);
   // The older Envoy is still its thread; the chat Envoy is a group.
   assert.deepEqual(envoys.threads.map((t: any) => t.threadId), ["thread-a"]);
   // Lanes only: an older Envoy's PRs stay off its row.
