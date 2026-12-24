@@ -294,6 +294,11 @@ export class Chat {
     return this.renderLines(this.state.view);
   }
 
+  /** The smaller 16–32 KB view, used for an acolyte's <main> so two views fit provider input caps. */
+  renderCompact(): string {
+    return this.renderLines(this.state.compactionView);
+  }
+
   /** Resolves once every logged message is summarized or its call failed. */
   settled(): Promise<void> {
     if (this.isSettled()) return Promise.resolve();

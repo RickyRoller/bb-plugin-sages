@@ -1187,7 +1187,10 @@ export default async function plugin(bb: BbPluginApi) {
       .filter((line) => line !== null)
       .join(" ");
     return [
-      mainView(chatOf(parent.id).render()),
+      // Use the lead's 16–32 KB compact view so <main> + <chat> + state stays
+      // well under provider prompt limits (e.g. Antigravity's ~192 KB cap).
+      // Every line is still zoomable via sage_zoom(id, n, "main").
+      mainView(chatOf(parent.id).renderCompact()),
       view,
       [date, acolyte, briefingState, specialists]
         .filter((part): part is string => part !== null)

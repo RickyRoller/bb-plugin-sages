@@ -108,8 +108,15 @@ test("the view survives a reload and stays within its budget", async () => {
     `view is ${viewBytes} bytes`,
   );
   const rendered = chat.render();
+  const compact = chat.renderCompact();
+  assert.ok(
+    Buffer.byteLength(compact) <= 32_000 + LINE_BYTES + 40,
+    `compact view is ${Buffer.byteLength(compact)} bytes`,
+  );
   chat.dispose();
-  assert.equal(new Chat(db, "s1", async () => "x").render(), rendered);
+  const reloaded = new Chat(db, "s1", async () => "x");
+  assert.equal(reloaded.render(), rendered);
+  assert.equal(reloaded.renderCompact(), compact);
 });
 
 test("a failing compactor backs off, holds no message up, and reports it", async (t) => {
