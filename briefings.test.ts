@@ -101,7 +101,7 @@ test("advanceTo bumps updatedI monotonically and never moves backward", () => {
       input: briefingToolInputSchema.parse({
         title: "Single-turn report",
         status: "ready",
-        changes: ["Added briefings table"],
+        summary: "Added briefings table",
       }),
       turnStart: 0,
       messageCount: chat.stats().messages,
@@ -255,10 +255,18 @@ test("resolveProgress prefers explicit progress and falls back to items", () => 
     briefingDataSchema.parse({
       title: "Single change",
       status: "ready",
-      changes: ["Updated README"],
+      summary: "Updated README",
     }),
   );
   assert.equal(none, null);
+
+  // Legacy persisted briefings containing a `changes` field still parse cleanly.
+  const legacy = briefingDataSchema.parse({
+    title: "Legacy card",
+    status: "ready",
+    changes: ["Old changelog bullet"],
+  });
+  assert.equal("changes" in legacy, false);
 });
 
 test("deleteForSage clears only that sage's briefings", () => {

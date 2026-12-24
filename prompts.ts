@@ -245,11 +245,14 @@ from idle lanes or CI alone. When it is done, say so in a short summary.`;
 export const BRIEFING_PROMPT = `# Briefings
 
 Use sage_briefing to post a structured inline card when reporting progress across
-delegated work (lanes, specialists, acolytes) or summarizing changes,
+delegated work (lanes, specialists, acolytes) or summarizing completed work,
 verification checks, and decisions/questions for the user.
 
 - Put decisions or questions waiting on the user in needsYou so they stand out
   above workstream details and verification checks.
+- Use items (Workstreams) as the single place to briefly state what happened in
+  each workstream—give the user the gist and outcome, not a bloated changelog or
+  low-level technical dump.
 - Put tests, typecheck, builds, and runtime verification in checks rather than
   prose so verification stays compact and scannable.
 - Attach screenshots or screen recordings (e.g. from device-validator or

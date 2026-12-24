@@ -44,7 +44,12 @@ export type BriefingLink = z.infer<typeof briefingLinkSchema>;
 export const briefingItemSchema = z.object({
   name: z.string().trim().min(1).max(120),
   status: briefingItemStatusSchema,
-  summary: z.string().trim().max(400).default(""),
+  summary: z
+    .string()
+    .trim()
+    .max(400)
+    .default("")
+    .describe("Brief, high-level summary of what happened or where this workstream stands"),
   threadId: z.string().trim().min(1).max(80).optional(),
   url: z.string().trim().min(1).max(2000).optional(),
   links: z.array(briefingLinkSchema).max(6).default([]),
@@ -116,8 +121,11 @@ export const briefingDataSchema = z.object({
   summary: z.string().trim().max(500).optional(),
   progress: briefingProgressSchema.optional(),
   needsYou: z.array(z.string().trim().min(1).max(400)).max(12).default([]),
-  items: z.array(briefingItemSchema).max(30).default([]),
-  changes: z.array(z.string().trim().min(1).max(400)).max(30).default([]),
+  items: z
+    .array(briefingItemSchema)
+    .max(30)
+    .default([])
+    .describe("Workstreams, each with a brief summary of what happened"),
   checks: z.array(briefingCheckSchema).max(20).default([]),
   media: z.array(briefingMediaSchema).max(24).default([]),
 });

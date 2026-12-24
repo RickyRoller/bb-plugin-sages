@@ -855,7 +855,6 @@ function collectMentionIds(
     const { data } = briefing;
     if (data.summary) scanText(data.summary);
     for (const question of data.needsYou) scanText(question);
-    for (const change of data.changes) scanText(change);
     for (const item of data.items) {
       if (item.threadId && !mentionCache.has(item.threadId)) {
         ids.add(item.threadId);
@@ -1722,7 +1721,7 @@ function SageChat({ sageId }: { sageId: string }) {
         {sage.archivedAt !== null || sage.closing || asking ? null : (
           // Its own box: the composer fills its parent's height, so lines
           // above it in a shared box would push its controls out of sight.
-          <div>
+          <BoundedComposerBox>
             <NewThreadComposer
               draftKey={`sage:${sage.id}`}
               placeholder={`Ask ${sage.name}…`}
@@ -1741,9 +1740,50 @@ function SageChat({ sageId }: { sageId: string }) {
                   : undefined
               }
             />
-          </div>
+          </BoundedComposerBox>
         )}
       </div>
+    </div>
+  );
+}
+
+/**
+ * Caps NewThreadComposer's total height so long drafts scroll inside the
+ * editor instead of covering the chat transcript: 50% of the visible shell
+ * height on mobile, and 600px (capped at 65% of the shell on short windows)
+ * on desktop. bb's ComposerEditorSlot reads `--composer-editor-available-height`
+ * when no host ComposerMaxHeightContext is set, so subtracting the measured
+ * toolbar/footer/attachment chrome keeps the controls visible and caps the
+ * whole composer box accurately.
+ */
+export function BoundedComposerBox({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const box = ref.current;
+    if (box === null) return;
+    const measureChrome = () => {
+      const scroll = box.querySelector<HTMLElement>(
+        "[data-promptbox-editor-scroll]",
+      );
+      if (scroll === null || box.offsetHeight <= 0 || scroll.offsetHeight <= 0) {
+        return;
+      }
+      const chrome = Math.max(0, box.offsetHeight - scroll.offsetHeight);
+      box.style.setProperty("--sages-composer-chrome", `${chrome}px`);
+    };
+    measureChrome();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measureChrome);
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <div
+      ref={ref}
+      data-sages-composer-box=""
+      className="[--sages-composer-max-height:calc(var(--bb-shell-height,100dvh)_*_0.5)] md:[--sages-composer-max-height:min(600px,calc(var(--bb-shell-height,100dvh)_*_0.65))] [--composer-editor-available-height:max(80px,calc(var(--sages-composer-max-height)_-_var(--sages-composer-chrome,7rem)))]"
+    >
+      {children}
     </div>
   );
 }

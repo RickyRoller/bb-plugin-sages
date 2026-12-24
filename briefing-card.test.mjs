@@ -80,10 +80,6 @@ const sampleBriefing = {
         ],
       },
     ],
-    changes: [
-      "Added briefings SQLite table and sage_briefing tool",
-      "Tracked lastSeenI read watermark",
-    ],
     checks: [
       { name: "typecheck", status: "pass", detail: "tsc --noEmit exited 0" },
       { name: "tests", status: "pass", detail: "68/68 passed" },
@@ -240,9 +236,9 @@ test("BriefingCard omits optional sections cleanly for a minimal single-turn rep
     data: {
       title: "Quick fix applied",
       status: "ready",
+      summary: "Fixed null check in parser",
       needsYou: [],
       items: [],
-      changes: ["Fixed null check in parser"],
       checks: [{ name: "tests", status: "pass" }],
       media: [],
     },

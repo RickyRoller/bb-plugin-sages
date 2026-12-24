@@ -493,3 +493,82 @@ test("marking an Envoy completed closes the details dialog only on success", asy
     slot.lifecycle.unmount();
   }
 });
+
+test("BoundedComposerBox caps composer height and tracks chrome height via ResizeObserver", async () => {
+  const React = await import("react");
+  const { BoundedComposerBox } = await import("./app.tsx");
+  const observers = [];
+  const originalResizeObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    constructor(cb) {
+      this.cb = cb;
+      this.disconnected = false;
+      observers.push(this);
+    }
+    observe() {}
+    disconnect() {
+      this.disconnected = true;
+    }
+  };
+  const Probe = () =>
+    React.createElement(
+      BoundedComposerBox,
+      null,
+      React.createElement("div", { "data-promptbox-editor-scroll": "" }),
+    );
+  const probeApp = await loadPluginApp(
+    definePluginApp((a) =>
+      a.slots.experimental_appOverlay({ id: "composer-cap", component: Probe }),
+    ),
+  );
+  const slot = renderSlot(probeApp.appOverlays[0], {}, { sdk, rpc: {} });
+  try {
+    const box = document.querySelector("[data-sages-composer-box]");
+    const scroll = document.querySelector("[data-promptbox-editor-scroll]");
+    assert.ok(box, "renders composer wrapper");
+    assert.ok(scroll, "renders inner scroll container");
+    assert.match(
+      box.className,
+      /\[--sages-composer-max-height:calc\(var\(--bb-shell-height,100dvh\)_\*_0\.5\)\]/,
+    );
+    assert.match(
+      box.className,
+      /md:\[--sages-composer-max-height:min\(600px,calc\(var\(--bb-shell-height,100dvh\)_\*_0\.65\)\)\]/,
+    );
+    assert.match(
+      box.className,
+      /\[--composer-editor-available-height:max\(80px,calc\(var\(--sages-composer-max-height\)_-_var\(--sages-composer-chrome,7rem\)\)\)\]/,
+    );
+    // In jsdom offsetHeight is 0, so it must not overwrite the CSS fallback with 0px.
+    assert.equal(box.style.getPropertyValue("--sages-composer-chrome"), "");
+
+    let boxHeight = 192;
+    let scrollHeight = 80;
+    Object.defineProperty(box, "offsetHeight", {
+      configurable: true,
+      get: () => boxHeight,
+    });
+    Object.defineProperty(scroll, "offsetHeight", {
+      configurable: true,
+      get: () => scrollHeight,
+    });
+    assert.equal(observers.length, 1);
+    observers[0].cb();
+    assert.equal(
+      box.style.getPropertyValue("--sages-composer-chrome"),
+      "112px",
+    );
+
+    // Adding an attachment strip increases boxHeight without changing scrollHeight.
+    boxHeight = 264;
+    observers[0].cb();
+    assert.equal(
+      box.style.getPropertyValue("--sages-composer-chrome"),
+      "184px",
+    );
+  } finally {
+    slot.unmount();
+    globalThis.ResizeObserver = originalResizeObserver;
+  }
+  assert.equal(observers[0]?.disconnected, true);
+});

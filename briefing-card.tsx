@@ -625,21 +625,6 @@ export function BriefingCard({
         </div>
       ) : null}
 
-      {data.changes.length > 0 ? (
-        <div className="border-t border-border/60 px-3.5 py-2.5">
-          <div className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-            Changes
-          </div>
-          <ul className="list-disc space-y-1 pl-4 text-sm text-foreground">
-            {data.changes.map((change, index) => (
-              <li key={index} className="min-w-0">
-                {renderInline(change)}
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
-
       {data.media.length > 0 ? (
         <MediaStrip sageId={briefing.sageId} media={data.media} />
       ) : null}
