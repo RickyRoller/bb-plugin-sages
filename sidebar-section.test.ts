@@ -5,7 +5,7 @@ import {
   makeThreadResponse,
 } from "@get-bb/plugin-sdk/testing";
 import { envoySchema, type Envoy } from "./envoy-contract.ts";
-import { registerSidebarSection } from "./sidebar-section.ts";
+import { chatStatus, registerSidebarSection } from "./sidebar-section.ts";
 
 const envoy = (id: string, threadId: string | null, issue = true): Envoy =>
   envoySchema.parse({
@@ -264,4 +264,43 @@ test("an Envoy with a chat heads its lanes; each lane gets its own workspace bad
   ]);
   // Decorators see each lane as a workspace of its own.
   assert.deepEqual(asked.map((each) => each.id), ["a", "d:l1", "d:l2", "d:l3"]);
+});
+
+test("chatStatus reports working while active specialists are running", () => {
+  assert.equal(
+    chatStatus({
+      id: "sage-1",
+      name: "Dev",
+      parentId: null,
+      running: false,
+      hasActiveSpecialists: true,
+      unread: false,
+      error: null,
+    }),
+    "working",
+  );
+  assert.equal(
+    chatStatus({
+      id: "sage-1",
+      name: "Dev",
+      parentId: null,
+      running: false,
+      hasActiveSpecialists: true,
+      unread: true,
+      error: "earlier failure",
+    }),
+    "working",
+  );
+  assert.equal(
+    chatStatus({
+      id: "sage-1",
+      name: "Dev",
+      parentId: null,
+      running: false,
+      hasActiveSpecialists: false,
+      unread: true,
+      error: null,
+    }),
+    "unread",
+  );
 });

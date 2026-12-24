@@ -1469,6 +1469,13 @@ export default async function plugin(bb: BbPluginApi) {
   /** Specialists that just finished, shown a little longer, by thread id. */
   const finished = new Map<string, SpecialistRun & { sageId: string }>();
   const LINGER_MS = 30_000;
+  /** True while this sage has at least one specialist handoff still running. */
+  function hasRunningSpecialists(sageId: string): boolean {
+    for (const worker of workers.values()) {
+      if (worker.sageId === sageId && worker.startedAt != null) return true;
+    }
+    return false;
+  }
   /** The specialists a sage's header shows: running ones, then recent ends. */
   function specialistRuns(sageId: string): SpecialistRun[] {
     const running = [...workers]
@@ -1659,6 +1666,7 @@ export default async function plugin(bb: BbPluginApi) {
         endedAt: Date.now(),
       });
       publish();
+      nudgeSidebar(bb);
       setTimeout(() => {
         finished.delete(threadId);
         publish();
@@ -1708,6 +1716,7 @@ export default async function plugin(bb: BbPluginApi) {
       workers.delete(threadId);
       await saveWorkers();
       publish();
+      if (kept.startedAt != null) nudgeSidebar(bb);
     })().catch((cause) =>
       bb.log.warn(`could not check a specialist's follow-up: ${errorText(cause)}`),
     );
@@ -1854,9 +1863,20 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  const withSpecialistActivity = (sage: Sage) => ({
+    ...sage,
+    hasActiveSpecialists: hasRunningSpecialists(sage.id),
+  });
+
   registerSidebarSection(bb, {
-    sages: () => sages.filter((each) => each.envoyId === null),
-    chat: (id) => sages.find((each) => each.id === id),
+    sages: () =>
+      sages
+        .filter((each) => each.envoyId === null)
+        .map(withSpecialistActivity),
+    chat: (id) => {
+      const sage = sages.find((each) => each.id === id);
+      return sage === undefined ? undefined : withSpecialistActivity(sage);
+    },
     reorderSages,
     envoys: () => envoys.list(),
     hiddenBadges: () => preferences.hiddenEnvoyBadges,
@@ -2202,6 +2222,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (thread === undefined)
           await bb.storage.kv.set(`handoff:${workerId}`, sageId);
         publish();
+        nudgeSidebar(bb);
         return [
           `${thread === undefined ? "Handed off" : "Sent the follow-up"} to ${specialist} in thread ${workerId} (reference it to the user as @thread:${workerId}).`,
           `Its report reaches this chat as a message starting "[${specialist}]". Do not wait for it or do its work meanwhile.`,

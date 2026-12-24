@@ -147,14 +147,15 @@ type ListedSage = {
   parentId: string | null;
   archivedAt?: string | null;
   running: boolean;
+  hasActiveSpecialists?: boolean;
   unread: boolean;
   error: string | null;
 };
 
-/** Working while a turn runs; then unread, or error if it failed, until seen. */
+/** Working while a turn or specialist runs; then unread, or error if it failed, until seen. */
 export function chatStatus(sage: ListedSage | undefined) {
   if (sage === undefined) return null;
-  if (sage.running) return "working" as const;
+  if (sage.running || sage.hasActiveSpecialists) return "working" as const;
   if (!sage.unread) return null;
   return sage.error === null ? ("unread" as const) : ("error" as const);
 }
