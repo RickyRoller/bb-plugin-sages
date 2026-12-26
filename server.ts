@@ -1758,14 +1758,46 @@ export default async function plugin(bb: BbPluginApi) {
       bb.log.warn(`could not deliver an Envoy report: ${errorText(cause)}`),
     );
   }
-  bb.events.on("thread.idle", ({ thread, lastAssistantText }) =>
-    workerDone(thread.id, "finished", async (name) => {
-      const text =
-        lastAssistantText ??
-        JSON.stringify(await bb.sdk.threads.output({ threadId: thread.id }));
-      return `[${name}] report (thread ${thread.id}):\n${text}`;
-    }),
-  );
+  /**
+   * True when a worker's latest completed turn switched environment
+   * directories via `update_environment_directory`, so bb is about to start a
+   * continuation turn in the new directory and this `thread.idle` is not the
+   * worker's final completion.
+   */
+  async function isContinuingEnvironmentSwitch(thread: {
+    id: string;
+    environmentId?: string | null;
+  }): Promise<boolean> {
+    let events: Awaited<ReturnType<typeof bb.sdk.threads.events.list>>;
+    try {
+      events = await bb.sdk.threads.events.list({
+        threadId: thread.id,
+        types: ["turn/completed", "system/operation"],
+        order: "desc",
+        limit: "20",
+      });
+    } catch {
+      return false;
+    }
+    return hasEnvironmentDirectorySwitchInLatestTurn(
+      events,
+      thread.environmentId ?? null,
+    );
+  }
+  bb.events.on("thread.idle", ({ thread, lastAssistantText }) => {
+    if (!workers.has(thread.id)) return;
+    void (async () => {
+      if (await isContinuingEnvironmentSwitch(thread)) return;
+      workerDone(thread.id, "finished", async (name) => {
+        const text =
+          lastAssistantText ??
+          JSON.stringify(await bb.sdk.threads.output({ threadId: thread.id }));
+        return `[${name}] report (thread ${thread.id}):\n${text}`;
+      });
+    })().catch((cause) =>
+      bb.log.warn(`could not handle worker idle: ${errorText(cause)}`),
+    );
+  });
   bb.events.on("thread.failed", ({ thread, error }) =>
     workerDone(
       thread.id,
@@ -2927,5 +2959,56 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return { exitCode: 1, stderr: usage };
     },
+  });
+}
+
+/**
+ * Checks descending thread events (`turn/completed`, `system/operation`) to
+ * see whether the latest completed turn switched environment directories via
+ * `update_environment_directory` into `environmentId`.
+ */
+export function hasEnvironmentDirectorySwitchInLatestTurn(
+  events: ReadonlyArray<{
+    type: string;
+    scope: { kind: string; turnId?: string };
+    data: unknown;
+  }>,
+  environmentId: string | null,
+): boolean {
+  const completed = events.find(
+    (event) =>
+      event.type === "turn/completed" &&
+      event.scope.kind === "turn" &&
+      typeof event.scope.turnId === "string",
+  );
+  if (completed === undefined) return false;
+  const turnId = completed.scope.turnId;
+  return events.some((event) => {
+    if (
+      event.type !== "system/operation" ||
+      event.scope.kind !== "turn" ||
+      event.scope.turnId !== turnId
+    ) {
+      return false;
+    }
+    const data = event.data as
+      | {
+          operation?: unknown;
+          status?: unknown;
+          metadata?: { nextEnvironmentId?: unknown };
+        }
+      | null
+      | undefined;
+    if (
+      data?.operation !== "environment_directory_update" ||
+      data?.status !== "completed"
+    ) {
+      return false;
+    }
+    const nextEnvironmentId = data.metadata?.nextEnvironmentId;
+    return (
+      typeof nextEnvironmentId === "string" &&
+      (environmentId === null || environmentId === nextEnvironmentId)
+    );
   });
 }

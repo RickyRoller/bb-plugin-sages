@@ -23,6 +23,8 @@ async function setup(options: { envoy?: boolean; envoyProjectId?: string } = {})
   const handoffs: Record<string, unknown>[] = [];
   /** Worker threads still running or with queued messages; the Envoy's turn is live. */
   const busy = new Set<string>(options.envoy ? ["turn-e"] : []);
+  /** Optional synthetic thread events per threadId, in descending seq order. */
+  const threadEvents = new Map<string, Array<{ type: string; scope: { kind: string; turnId?: string }; data: unknown }>>();
   const { bb, harness } = createFakePluginHost({
     pluginId: "sages",
     experimental_hostEntry: true,
@@ -40,6 +42,10 @@ async function setup(options: { envoy?: boolean; envoyProjectId?: string } = {})
             status: busy.has(threadId) ? "active" : "idle",
           }),
         list: async () => [],
+        events: {
+          list: async ({ threadId }: { threadId: string }) =>
+            threadEvents.get(threadId) ?? [],
+        },
         queuedMessages: { list: async () => [] },
         send: async () => ({}),
       },
@@ -115,9 +121,17 @@ async function setup(options: { envoy?: boolean; envoyProjectId?: string } = {})
       ? { text: result, isError: false }
       : { text: (result as any).content[0].text as string, isError: (result as any).isError === true };
   };
-  const idle = async (threadId: string, text: string) => {
+  const idle = async (
+    threadId: string,
+    text: string,
+    extra: { environmentId?: string | null } = {},
+  ) => {
     await harness.behavior.emitThreadEvent("thread.idle", {
-      thread: makeThreadResponse({ id: threadId, projectId: "project-1" }),
+      thread: makeThreadResponse({
+        id: threadId,
+        projectId: "project-1",
+        ...(extra.environmentId === undefined ? {} : { environmentId: extra.environmentId }),
+      }),
       lastAssistantText: text,
     } as any);
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -128,7 +142,7 @@ async function setup(options: { envoy?: boolean; envoyProjectId?: string } = {})
       .map((call) => call[0] as any)
       .filter((sent) => sent.threadId === threadId)
       .map((sent) => sent.input[1].text as string);
-  return { harness, handoffs, busy, handoff, idle, reports };
+  return { harness, handoffs, busy, threadEvents, handoff, idle, reports };
 }
 
 test("an Envoy's sage_handoff forwards the lane and thread for a follow-up", async () => {
@@ -291,6 +305,59 @@ test("project cannot be combined with a lane or a follow-up thread", async () =>
       assert.match(result.text, /omit project/);
     }
     assert.equal(s.handoffs.length, 0);
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("a specialist switching environment directories stays tracked until its continuation turn finishes", async () => {
+  const s = await setup();
+  try {
+    await s.handoff({ specialist: "game-developer", task: "Tune spear pacing" });
+    // Turn 1 calls update_environment_directory and ends; bb emits thread.idle
+    // before starting turn 2 in the new environment.
+    s.threadEvents.set("worker-1", [
+      {
+        type: "turn/completed",
+        scope: { kind: "turn", turnId: "t-1" },
+        data: { status: "completed" },
+      },
+      {
+        type: "system/operation",
+        scope: { kind: "turn", turnId: "t-1" },
+        data: {
+          operation: "environment_directory_update",
+          status: "completed",
+          metadata: {
+            previousEnvironmentId: "env-1",
+            nextEnvironmentId: "env-2",
+            nextPath: "/tmp/instance",
+          },
+        },
+      },
+    ]);
+    await s.idle("worker-1", "Switched directory, continuing next turn.", {
+      environmentId: "env-2",
+    });
+    assert.equal(s.reports().length, 0);
+
+    // Turn 2 finishes in env-2 without another directory switch: now report.
+    s.threadEvents.set("worker-1", [
+      {
+        type: "turn/completed",
+        scope: { kind: "turn", turnId: "t-2" },
+        data: { status: "completed" },
+      },
+      ...s.threadEvents.get("worker-1")!,
+    ]);
+    await s.idle("worker-1", "Spear pacing tuned and verified.", {
+      environmentId: "env-2",
+    });
+    assert.equal(s.reports().length, 1);
+    assert.match(
+      s.reports()[0]!,
+      /^\[game-developer\] report \(thread worker-1\):\nSpear pacing tuned and verified\./,
+    );
   } finally {
     await s.harness.lifecycle.dispose();
   }
