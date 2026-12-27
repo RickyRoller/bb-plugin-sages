@@ -140,6 +140,7 @@ export const specialistSchema = z.object({
   providerId: z.string().nullable(),
   model: z.string().nullable(),
   reasoningLevel: z.enum(["low", "medium", "high", "xhigh", "max"]).nullable(),
+  projectId: z.string().nullable().optional().default(null),
 });
 export type Specialist = z.infer<typeof specialistSchema>;
 // BB validates the complete composer request at spawn. Only accepted execution

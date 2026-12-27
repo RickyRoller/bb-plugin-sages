@@ -324,6 +324,7 @@ const specialistSchema = z.looseObject({
   providerId: z.string().nullable(),
   model: z.string().nullable(),
   reasoningLevel: z.string().nullable(),
+  projectId: z.string().nullable().optional().default(null),
 });
 type Specialist = z.infer<typeof specialistSchema>;
 
@@ -1076,7 +1077,7 @@ export default async function plugin(bb: BbPluginApi) {
       ...(request as Record<string, unknown>),
       projectId: request.projectId,
       input: [
-        ...(await turnContext(sage, view)).map((text) => ({
+        ...(await turnContext(sage, view, request.projectId)).map((text) => ({
           type: "text",
           text,
           visibility: "agent-only",
@@ -1125,7 +1126,11 @@ export default async function plugin(bb: BbPluginApi) {
    * What a turn sees before the user's message: the views, then the state of
    * the world, which is read now so every turn sees it as it is.
    */
-  async function turnContext(sage: Sage, view: string): Promise<string[]> {
+  async function turnContext(
+    sage: Sage,
+    view: string,
+    turnProjectId: string | null = sage.projectId,
+  ): Promise<string[]> {
     const date = `Date: ${new Date().toString()}`;
     const briefingState = briefings.turnContext(
       sage.id,
@@ -1140,7 +1145,9 @@ export default async function plugin(bb: BbPluginApi) {
           .join("\n\n"),
       ];
     }
-    const specialists = specialistsText(await listSpecialists());
+    const specialists = specialistsText(
+      await listSpecialists(turnProjectId ?? sage.projectId),
+    );
     if (sage.parentId === null) {
       const open = sages.filter(
         (acolyte) =>
@@ -1202,9 +1209,15 @@ export default async function plugin(bb: BbPluginApi) {
   async function envoyState(envoyId: string): Promise<string[]> {
     const envoy = envoys.get(envoyId);
     if (envoy === null) return ["This Envoy no longer exists."];
+    const envoyProjectIds = new Set([
+      envoy.projectId,
+      ...envoy.lanes
+        .filter((lane) => lane.replacedBy === null)
+        .map((lane) => lane.projectId),
+    ]);
     const [projects, known] = await Promise.all([
       bb.sdk.projects.list({ includePersonal: false }).catch(() => []),
-      listSpecialists(),
+      listSpecialists(envoyProjectIds),
     ]);
     const projectName = (id: string) =>
       projects.find((each) => each.id === id)?.name ?? id;
@@ -1441,7 +1454,9 @@ export default async function plugin(bb: BbPluginApi) {
 
   // --- Specialists ---
 
-  async function listSpecialists(): Promise<Specialist[] | null> {
+  async function listSpecialists(
+    scope?: string | ReadonlySet<string> | null,
+  ): Promise<Specialist[] | null> {
     try {
       const { specialists } = await bb.sdk.plugins.callRpc({
         pluginId: "specialists",
@@ -1449,7 +1464,18 @@ export default async function plugin(bb: BbPluginApi) {
         input: null,
         outputSchema: z.object({ specialists: z.array(specialistSchema) }),
       });
-      return specialists;
+      if (scope === undefined) return specialists;
+      if (scope === null) {
+        return specialists.filter((each) => each.projectId === null);
+      }
+      if (typeof scope === "string") {
+        return specialists.filter(
+          (each) => each.projectId === null || each.projectId === scope,
+        );
+      }
+      return specialists.filter(
+        (each) => each.projectId === null || scope.has(each.projectId),
+      );
     } catch (cause) {
       bb.log.warn(`could not list specialists: ${errorText(cause)}`);
       return null;
@@ -2268,7 +2294,9 @@ export default async function plugin(bb: BbPluginApi) {
           outputSchema: z.object({ threadId: z.string() }),
         });
         const listed = known?.find(
-          (each) => each.name.toLowerCase() === specialist.toLowerCase(),
+          (each) =>
+            each.name.toLowerCase() === specialist.toLowerCase() &&
+            (each.projectId === null || each.projectId === projectId),
         );
         workers.set(workerId, {
           sageId,

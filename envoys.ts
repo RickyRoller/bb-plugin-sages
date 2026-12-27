@@ -328,7 +328,9 @@ export async function registerEnvoys(
     return envoy;
   }
 
-  async function specialists(): Promise<Specialist[] | null> {
+  async function specialists(
+    projectId?: string | null,
+  ): Promise<Specialist[] | null> {
     try {
       const result = await bb.sdk.plugins.callRpc({
         pluginId: "specialists",
@@ -336,7 +338,12 @@ export async function registerEnvoys(
         input: null,
         outputSchema: z.object({ specialists: z.array(specialistSchema) }),
       });
-      return result.specialists;
+      if (projectId === undefined) return result.specialists;
+      return result.specialists.filter(
+        (each) =>
+          each.projectId === null ||
+          (projectId !== null && each.projectId === projectId),
+      );
     } catch {
       return null;
     }
@@ -514,7 +521,7 @@ export async function registerEnvoys(
         });
     }
     const launch = launchData(id);
-    const available = await specialists();
+    const available = await specialists(envoy.projectId);
     const settings = await read();
     let context = agentContext(settings, envoy, available);
     const execution = executionFor(launch, settings);
@@ -699,7 +706,10 @@ export async function registerEnvoys(
         });
       update(id, { lanes: [...get(id).lanes.filter((each) => !(each.name.toLowerCase() === key && each.creation === "failed")), lane] });
       const launch = launchData(id);
-      const [available, settings] = await Promise.all([specialists(), read()]);
+      const [available, settings] = await Promise.all([
+        specialists(lane.projectId),
+        read(),
+      ]);
       let context = agentContext(settings, envoy, available, lane);
       let execution: NewThreadRequest;
       try {
