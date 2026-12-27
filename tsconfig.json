@@ -49,6 +49,8 @@
     "app.tsx",
     "navigation.ts",
     "sage-switcher.tsx",
+    "system-issue.ts",
+    "system-issue.test.ts",
     "specialists-line.tsx",
     "components",
     "lib",

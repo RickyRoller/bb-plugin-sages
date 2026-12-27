@@ -45,6 +45,9 @@ function SagesSettings() {
   const [fallback, setFallback] = useState<PickerValue | null>(null);
   const [specialists, setSpecialists] = useState<Specialist[] | null>(null);
   const [sages, setSages] = useState<ListedSage[] | null>(null);
+  const [projects, setProjects] = useState<{ id: string; name: string }[] | null>(
+    null,
+  );
   const [error, setError] = useState<string | null>(null);
   const report = useCallback((cause: unknown) => {
     setError(cause instanceof Error ? cause.message : String(cause));
@@ -53,6 +56,9 @@ function SagesSettings() {
   useEffect(() => {
     rpc.call("sages_preferences").then(setPreferences, report);
     rpc.call("sages_list", null).then((result) => setSages(result.sages), report);
+    rpc
+      .call("sages_projects", null)
+      .then((result) => setProjects(result.projects), report);
     envoyRpc
       .call("envoys_specialists")
       .then((result) => setSpecialists(result.specialists), report);
@@ -219,6 +225,51 @@ function SagesSettings() {
           ) : null}
         </select>
       </label>
+      <div className="space-y-2 text-sm">
+        <p className="font-medium">Project system auditors</p>
+        <p className="text-xs text-muted-foreground">
+          For each project with a chosen sage or acolyte, every thread in that
+          project (except the auditor itself) gets a{" "}
+          <code className="font-mono">report_system_issue</code> tool that
+          actively delivers system, pipeline, and architecture reports to it.
+        </p>
+        <div className="space-y-2">
+          {(projects ?? []).map((project) => {
+            const current =
+              preferences.systemIssueTargetsByProject[project.id] ?? "";
+            return (
+              <label
+                key={project.id}
+                className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between sm:gap-3"
+              >
+                <span className="truncate text-xs font-medium">
+                  {project.name}
+                </span>
+                <select
+                  className={`${SELECT} sm:max-w-xs`}
+                  value={current}
+                  onChange={(e) => {
+                    const next = { ...preferences.systemIssueTargetsByProject };
+                    if (e.target.value) next[project.id] = e.target.value;
+                    else delete next[project.id];
+                    void save({ systemIssueTargetsByProject: next });
+                  }}
+                >
+                  <option value="">None (tool disabled)</option>
+                  {inboxes.map((each) => (
+                    <option key={each.id} value={each.id}>
+                      {each.label}
+                    </option>
+                  ))}
+                  {current && !inboxes.some((each) => each.id === current) ? (
+                    <option value={current}>{current} (unavailable)</option>
+                  ) : null}
+                </select>
+              </label>
+            );
+          })}
+        </div>
+      </div>
       <div className="space-y-2 text-sm">
         <p className="font-medium">Envoy badges</p>
         <p className="text-xs text-muted-foreground">

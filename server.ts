@@ -46,6 +46,16 @@ import {
   type FeedbackCaller,
 } from "./feedback.ts";
 import {
+  SYSTEM_ISSUE_DESCRIPTION,
+  SYSTEM_ISSUE_INSTRUCTIONS,
+  SYSTEM_ISSUE_TOOL,
+  formatSystemIssue,
+  formatSystemIssueNotice,
+  systemIssueParameters,
+  systemIssueTarget,
+  type SystemIssueCaller,
+} from "./system-issue.ts";
+import {
   COMPACTION_PROMPT,
   HANDOFF_PROMPT,
   ACOLYTE_PROMPT,
@@ -169,6 +179,10 @@ const preferencesSchema = z.object({
   readyHandoffSpecialist: z.string().default(""),
   /** The sage or acolyte report_feedback files into; null leaves the tool off. */
   feedbackTargetSageId: z.string().nullable().default(null),
+  /** Per-project sage or acolyte that report_system_issue actively delivers to. */
+  systemIssueTargetsByProject: z
+    .record(z.string().min(1), z.string().min(1))
+    .default({}),
   /** Envoy badge sources left off sidebar rows: "issue" or a plugin id. */
   hiddenEnvoyBadges: z.array(z.string().max(200)).max(100).default([]),
 });
@@ -187,9 +201,23 @@ export const rpcContract = defineRpcContract({
       laneModel: summaryModelSchema.optional(),
       readyHandoffSpecialist: z.string().optional(),
       feedbackTargetSageId: z.string().nullable().optional(),
+      systemIssueTargetsByProject: z
+        .record(z.string().min(1), z.string().min(1))
+        .optional(),
       hiddenEnvoyBadges: z.array(z.string().max(200)).max(100).optional(),
     }),
     output: preferencesSchema,
+  },
+  sages_projects: {
+    input: z.null(),
+    output: z.object({
+      projects: z.array(
+        z.object({
+          id: z.string(),
+          name: z.string(),
+        }),
+      ),
+    }),
   },
   sages_list: {
     input: z.null(),
@@ -1979,6 +2007,11 @@ export default async function plugin(bb: BbPluginApi) {
       if (patch.hiddenEnvoyBadges) nudgeSidebar(bb);
       return preferences;
     },
+    sages_projects: async () => ({
+      projects: (await bb.sdk.projects.list({ includePersonal: false })).map(
+        (project) => ({ id: project.id, name: project.name }),
+      ),
+    }),
     sages_list: () => ({
       sages: sages.map((sage) => ({
         ...sage,
@@ -2628,6 +2661,134 @@ export default async function plugin(bb: BbPluginApi) {
         return `Logged to "${target.name}" feedback inbox. Continue your task.`;
       }),
   });
+  /** The configured system auditor for a project, if still an open non-Envoy sage/acolyte. */
+  const activeSystemIssueTarget = (projectId: string | null) =>
+    systemIssueTarget(sages, preferences.systemIssueTargetsByProject, projectId);
+  /** Who is calling report_system_issue; every lookup is best-effort. */
+  async function systemIssueCaller(
+    threadId: string,
+    projectId: string,
+  ): Promise<{ caller: SystemIssueCaller; turnOf: Sage | null }> {
+    const quiet = <T,>(work: () => Promise<T>) => work().catch(() => null);
+    const [thread, project, turnOf] = await Promise.all([
+      quiet(() => bb.sdk.threads.get({ threadId })),
+      quiet(() => bb.sdk.projects.get({ projectId })),
+      quiet(() => sageOfTurn(threadId)),
+    ]);
+    const base: SystemIssueCaller = {
+      threadId,
+      role: "thread",
+      title: thread?.title ?? null,
+      project: project?.name ?? null,
+      provider: thread?.providerId ?? null,
+    };
+    if (turnOf) {
+      const chatEnvoy = turnOf.envoyId ? envoys.get(turnOf.envoyId) : null;
+      if (chatEnvoy) {
+        return {
+          caller: { ...base, role: "envoy", envoy: chatEnvoy.name, title: null },
+          turnOf,
+        };
+      }
+      return {
+        caller: {
+          ...base,
+          role: turnOf.parentId === null ? "sage" : "acolyte",
+          sageName: turnOf.name,
+        },
+        turnOf,
+      };
+    }
+    const own = envoys.ofThread(threadId);
+    if (own) {
+      return {
+        caller: {
+          ...base,
+          role: "lane",
+          envoy: own.envoy.name,
+          lane: own.lane?.name ?? null,
+        },
+        turnOf: null,
+      };
+    }
+    if (thread?.originPluginId !== "specialists") {
+      return { caller: base, turnOf: null };
+    }
+    const metadata = await quiet(() =>
+      bb.sdk.threads.experimental_listPluginMetadata({
+        pluginId: "specialists",
+        threadIds: [threadId],
+      }),
+    );
+    const name = metadata?.threads[0]?.metadata.specialist;
+    const parentId = thread.parentThreadId;
+    const parent = parentId ? envoys.ofThread(parentId) : null;
+    const parentTurn =
+      parentId && !parent ? await quiet(() => sageOfTurn(parentId)) : null;
+    const parentEnvoy = parentTurn?.envoyId
+      ? envoys.get(parentTurn.envoyId)
+      : null;
+    return {
+      caller: {
+        ...base,
+        role: "specialist",
+        specialist: typeof name === "string" ? name : null,
+        envoy: parent?.envoy.name ?? parentEnvoy?.name ?? null,
+        lane: parent?.lane?.name ?? null,
+      },
+      turnOf: null,
+    };
+  }
+  bb.agents.registerTool({
+    name: SYSTEM_ISSUE_TOOL,
+    description: SYSTEM_ISSUE_DESCRIPTION,
+    instructions: SYSTEM_ISSUE_INSTRUCTIONS,
+    presentation: {
+      label: {
+        pending: "Reporting system issue",
+        completed: "Reported system issue",
+      },
+    },
+    parameters: systemIssueParameters,
+    execute: (input, { threadId, projectId }) =>
+      toolResult(async () => {
+        const unavailable = () =>
+          new Error(
+            "No system auditor is configured for this project; continue your task without reporting.",
+          );
+        const { caller, turnOf } = await systemIssueCaller(threadId, projectId);
+        const effectiveProjectId = projectId || turnOf?.projectId || null;
+        const initialTarget = activeSystemIssueTarget(effectiveProjectId);
+        if (initialTarget === null) throw unavailable();
+        if (turnOf?.id === initialTarget.id) {
+          throw new Error(
+            `You are "${initialTarget.name}", the configured system auditor for this project; do not report issues to yourself.`,
+          );
+        }
+        const entry = formatSystemIssue(input, caller);
+        const notice = formatSystemIssueNotice(input);
+        let delivered = true;
+        let fallbackError: string | null = null;
+        await serial(initialTarget.id, async () => {
+          const target = activeSystemIssueTarget(effectiveProjectId);
+          if (target?.id !== initialTarget.id) throw unavailable();
+          try {
+            await deliver(target.id, threadId, notice, entry, "work");
+          } catch (cause) {
+            delivered = false;
+            fallbackError = errorText(cause);
+            bb.log.warn(
+              `could not actively deliver system issue to ${target.name}: ${fallbackError}`,
+            );
+            chatOf(target.id).append("work", entry);
+            await updateSage(target.id, { unread: true });
+          }
+        });
+        return delivered
+          ? `Sent system issue report to "${initialTarget.name}" for triage. Continue your task.`
+          : `Logged system issue report to "${initialTarget.name}" (could not wake it immediately: ${fallbackError}). Continue your task.`;
+      }),
+  });
   // A thread is a sage's turn when its metadata names a sage. The metadata
   // is writable by any client; all it unlocks is reading that sage's chat.
   bb.agents.configure((context) => {
@@ -2636,6 +2797,10 @@ export default async function plugin(bb: BbPluginApi) {
     const { sageId } = context.pluginMetadata;
     const sage = sages.find((candidate) => candidate.id === sageId);
     const feedbackOn = activeFeedbackTarget() !== null;
+    const effectiveProjectId = context.project?.id ?? sage?.projectId ?? null;
+    const systemAuditor = activeSystemIssueTarget(effectiveProjectId);
+    const systemIssueOn =
+      systemAuditor !== null && sage?.id !== systemAuditor.id;
     // Ordinary threads get the CLI skill so "create a sage/acolyte" finds it;
     // sage turns use their own tools instead.
     if (sage?.envoyId != null) {
@@ -2652,6 +2817,7 @@ export default async function plugin(bb: BbPluginApi) {
             ? [REPORT_TOOL]
             : []),
           ...(feedbackOn ? [FEEDBACK_TOOL] : []),
+          ...(systemIssueOn ? [SYSTEM_ISSUE_TOOL] : []),
         ],
         skills: [],
         instructions: envoy ? envoys.chatInstructions(envoy.id) : "",
@@ -2664,13 +2830,17 @@ export default async function plugin(bb: BbPluginApi) {
         envoys.ofContext(context) !== null || context.origin.pluginId === "specialists";
       return {
         ...own,
-        tools: [...own.tools, ...(eligible && feedbackOn ? [FEEDBACK_TOOL] : [])],
+        tools: [
+          ...own.tools,
+          ...(eligible && feedbackOn ? [FEEDBACK_TOOL] : []),
+          ...(systemIssueOn ? [SYSTEM_ISSUE_TOOL] : []),
+        ],
         skills: ["sages"],
       };
     }
     return {
-      tools:
-        sage.parentId === null
+      tools: [
+        ...(sage.parentId === null
           ? [
               ZOOM_TOOL,
               DATE_TOOL,
@@ -2680,7 +2850,9 @@ export default async function plugin(bb: BbPluginApi) {
               MESSAGE_TOOL,
               ENVOY_TOOL,
             ]
-          : [ZOOM_TOOL, DATE_TOOL, BRIEFING_TOOL, HANDOFF_TOOL, ENVOY_TOOL],
+          : [ZOOM_TOOL, DATE_TOOL, BRIEFING_TOOL, HANDOFF_TOOL, ENVOY_TOOL]),
+        ...(systemIssueOn ? [SYSTEM_ISSUE_TOOL] : []),
+      ],
       skills: [],
       instructions: sageInstructions(sage),
     };
@@ -2759,6 +2931,13 @@ export default async function plugin(bb: BbPluginApi) {
         name: "remove",
         summary: "Delete a sage and its whole chat",
         usage: "bb sages remove <sage-id> [--json]",
+      },
+      {
+        name: "system-auditor",
+        summary:
+          "Configure per-project targets for the report_system_issue tool",
+        usage:
+          "bb sages system-auditor [list | set <project-id> <sage-id> | clear <project-id>] [--json]",
       },
     ],
     async run(argv, ctx) {
@@ -2974,6 +3153,92 @@ export default async function plugin(bb: BbPluginApi) {
             findSage(sageId);
             await removeSage(sageId);
             return reply({ removed: true, id: sageId }, `Removed ${sageId}`);
+          }
+          case "system-auditor": {
+            const sub = rest[0] ?? "list";
+            if (sub === "list" && rest.length <= 1) {
+              const projects = await bb.sdk.projects.list({ includePersonal: false });
+              const entries = Object.entries(preferences.systemIssueTargetsByProject).map(
+                ([projectId, targetId]) => {
+                  const project = projects.find((each) => each.id === projectId);
+                  const target = sages.find((each) => each.id === targetId);
+                  return {
+                    projectId,
+                    projectName: project?.name ?? null,
+                    sageId: targetId,
+                    sageName: target?.name ?? null,
+                    active:
+                      target !== undefined &&
+                      target.envoyId === null &&
+                      target.archivedAt === null,
+                  };
+                },
+              );
+              return reply(
+                entries,
+                entries.length === 0
+                  ? "No project system auditors configured."
+                  : entries
+                      .map(
+                        (entry) =>
+                          `${entry.projectName ?? entry.projectId} (${entry.projectId}) -> ${entry.sageName ?? entry.sageId} (${entry.sageId})${entry.active ? "" : " [inactive]"}`,
+                      )
+                      .join("\n"),
+              );
+            }
+            if (sub === "set" && rest.length === 3) {
+              const [, projectId, targetId] = rest;
+              if (!projectId || !targetId) break;
+              const projects = await bb.sdk.projects.list({ includePersonal: false });
+              const project = projects.find((each) => each.id === projectId);
+              if (!project) {
+                return {
+                  exitCode: 1,
+                  stderr: `No project with id ${projectId}. Run "bb project list" to see ids.`,
+                };
+              }
+              const target = findSage(targetId);
+              if (target.envoyId !== null || target.archivedAt !== null) {
+                return {
+                  exitCode: 1,
+                  stderr: `"${target.name}" must be an open sage or acolyte (not an Envoy or archived).`,
+                };
+              }
+              const nextMap = {
+                ...preferences.systemIssueTargetsByProject,
+                [projectId]: targetId,
+              };
+              const next = preferencesSchema.parse({
+                ...preferences,
+                systemIssueTargetsByProject: nextMap,
+              });
+              await bb.storage.kv.set("preferences", next);
+              preferences = next;
+              return reply(
+                { projectId, sageId: targetId, preferences },
+                `Set system auditor for ${project.name} (${projectId}) to ${target.name} (${targetId}).`,
+              );
+            }
+            if (sub === "clear" && rest.length === 2) {
+              const [, projectId] = rest;
+              if (!projectId) break;
+              const nextMap = { ...preferences.systemIssueTargetsByProject };
+              const existed = projectId in nextMap;
+              delete nextMap[projectId];
+              const next = preferencesSchema.parse({
+                ...preferences,
+                systemIssueTargetsByProject: nextMap,
+              });
+              await bb.storage.kv.set("preferences", next);
+              preferences = next;
+              return reply(
+                { cleared: existed, projectId, preferences },
+                existed
+                  ? `Cleared system auditor for ${projectId}.`
+                  : `No system auditor was configured for ${projectId}.`,
+              );
+            }
+            break;
           }
         }
       } catch (cause) {

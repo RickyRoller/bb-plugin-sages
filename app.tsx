@@ -63,6 +63,7 @@ import {
 import { EndFollower } from "./scroll-follow";
 import { PANEL_PATH, toSage } from "./navigation";
 import { SageHeaderTitle } from "./sage-switcher";
+import { parseSystemIssueWorkLine } from "./system-issue";
 import { SpecialistsLine } from "./specialists-line";
 
 /** The sage list, kept current by the server's "sages-changed" signal. */
@@ -465,6 +466,34 @@ function useBriefings(
 /** A specialist's report: one quiet line that opens the specialist's thread. */
 function WorkLine({ text }: { text: string }) {
   const navigate = useBbNavigate();
+  const issue = parseSystemIssueWorkLine(text);
+  if (issue) {
+    return (
+      <div className="flex flex-col gap-1 self-start rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-700 dark:text-amber-300">
+            {issue.kind}
+          </span>
+          <span className="font-medium text-foreground">{issue.summary}</span>
+          <button
+            type="button"
+            onClick={() => navigate.toThread(issue.threadId)}
+            className="text-muted-foreground underline decoration-dotted underline-offset-2 hover:text-foreground"
+          >
+            open thread
+          </button>
+        </div>
+        {issue.meta ? (
+          <div className="text-[11px] text-muted-foreground">{issue.meta}</div>
+        ) : null}
+        {issue.details ? (
+          <div className="whitespace-pre-wrap text-foreground/90">
+            {issue.details}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
   const match = /^\[([^\]]+)\] (report|failed) \(thread (\S+)\)/u.exec(text);
   const name = match?.[1] ?? "A specialist";
   const threadId = match?.[3] ?? null;
