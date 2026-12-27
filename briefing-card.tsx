@@ -48,12 +48,23 @@ const BRIEFING_STATUS: Record<BriefingStatus, StatusStyle> = {
   },
 };
 
-const ITEM_STATUS: Record<BriefingItemStatus, { label: string; dotClass: string }> = {
+const ITEM_STATUS: Record<
+  BriefingItemStatus,
+  { label: string; dotClass: string; badgeClass?: string }
+> = {
   pending: { label: "pending", dotClass: "bg-muted-foreground/40" },
   working: { label: "working", dotClass: "bg-amber-500 animate-pulse" },
   done: { label: "done", dotClass: "bg-emerald-500" },
-  blocked: { label: "blocked", dotClass: "bg-amber-500" },
-  failed: { label: "failed", dotClass: "bg-destructive" },
+  blocked: {
+    label: "blocked",
+    dotClass: "bg-amber-500",
+    badgeClass: "text-amber-600 dark:text-amber-400",
+  },
+  failed: {
+    label: "failed",
+    dotClass: "bg-destructive",
+    badgeClass: "text-destructive",
+  },
 };
 
 const CHECK_STATUS: Record<
@@ -103,6 +114,67 @@ function pathDisplayName(path: string): string {
   return slash >= 0 ? clean.slice(slash + 1) : clean;
 }
 
+export type BriefingLinkKind =
+  | "thread"
+  | "video"
+  | "image"
+  | "audio"
+  | "pr"
+  | "doc"
+  | "code"
+  | "folder"
+  | "file"
+  | "external";
+
+const VIDEO_EXT = /\.(mp4|mov|webm|mkv|avi|m4v|ogv)$/iu;
+const IMAGE_EXT = /\.(png|jpe?g|webp|gif|svg|avif|bmp|ico|tiff?)$/iu;
+const AUDIO_EXT = /\.(mp3|wav|ogg|m4a|flac|aac|opus)$/iu;
+const DOC_EXT = /\.(md|mdx|txt|pdf|rst|docx?|rtf)$/iu;
+const CODE_EXT =
+  /\.(tsx?|jsx?|mjs|cjs|py|rs|go|c|h|cpp|hpp|cs|java|kt|swift|rb|php|json|ya?ml|toml|css|scss|html?|sh|zsh|bash|sql|xml|ini|cfg|uasset|blend|fbx)$/iu;
+const VIDEO_HOSTS = new Set([
+  "youtube.com",
+  "youtu.be",
+  "vimeo.com",
+  "loom.com",
+  "www.youtube.com",
+  "m.youtube.com",
+  "www.vimeo.com",
+  "www.loom.com",
+]);
+
+function inferExtensionKind(pathname: string): BriefingLinkKind | null {
+  const cleaned = pathname.replace(/[?#].*$/u, "").replace(/:\d+(?::\d+)?$/u, "");
+  if (VIDEO_EXT.test(cleaned)) return "video";
+  if (IMAGE_EXT.test(cleaned)) return "image";
+  if (AUDIO_EXT.test(cleaned)) return "audio";
+  if (DOC_EXT.test(cleaned)) return "doc";
+  if (CODE_EXT.test(cleaned)) return "code";
+  return null;
+}
+
+export function inferLinkKind(link: BriefingLink): BriefingLinkKind {
+  if (link.threadId !== undefined) return "thread";
+  if (link.url !== undefined) {
+    try {
+      const parsed = new URL(link.url);
+      if (/\/(pull|merge_requests)\/\d+/u.test(parsed.pathname)) return "pr";
+      if (VIDEO_HOSTS.has(parsed.hostname.toLowerCase())) return "video";
+      const extKind = inferExtensionKind(parsed.pathname);
+      if (extKind !== null) return extKind;
+    } catch {
+      // Fall through to generic external link.
+    }
+    return "external";
+  }
+  if (link.path !== undefined) {
+    if (/[\\/]+$/u.test(link.path)) return "folder";
+    const extKind = inferExtensionKind(link.path);
+    return extKind ?? "file";
+  }
+  return "external";
+}
+
 function itemLinks(item: BriefingItem): BriefingLink[] {
   const links: BriefingLink[] = [];
   if (item.threadId !== undefined) {
@@ -122,15 +194,21 @@ function itemLinks(item: BriefingItem): BriefingLink[] {
   }
   return links;
 }
+
+const LINK_ICON_CLASS = "size-3 shrink-0 text-muted-foreground";
+
 const CHIP_CLASS = [
-  "inline-flex max-w-44 items-center gap-1 rounded border border-border/80",
-  "bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium text-foreground hover:bg-muted",
+  "inline-flex max-w-full sm:max-w-60 items-center gap-1.5 rounded-md border border-border/75",
+  "bg-muted/35 px-2 py-0.5 text-[11px] font-medium text-foreground/90 transition-colors hover:bg-muted",
 ].join(" ");
 
 const PATH_CHIP_CLASS = [
-  "inline-flex max-w-52 items-center truncate rounded border border-border/70",
-  "bg-muted/30 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground",
+  "inline-flex max-w-full sm:max-w-60 items-center gap-1.5 rounded-md border border-border/65",
+  "bg-muted/25 px-2 py-0.5 font-mono text-[11px] text-muted-foreground",
 ].join(" ");
+
+const SECTION_LABEL_CLASS =
+  "text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/80";
 
 const CARD_CLASS = [
   "min-w-0 overflow-hidden rounded-xl border border-border",
@@ -141,8 +219,8 @@ const PILL_BASE =
   "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium";
 
 const NEEDS_YOU_HEADING = [
-  "mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold",
-  "uppercase tracking-wide text-amber-600 dark:text-amber-400",
+  "mb-2 flex items-center gap-1.5 text-[10px] font-semibold",
+  "uppercase tracking-wider text-amber-600 dark:text-amber-400",
 ].join(" ");
 
 const TOGGLE_CLASS =
@@ -159,8 +237,8 @@ const MEDIA_FRAME_CLASS =
   "relative flex h-24 w-full items-center justify-center overflow-hidden bg-muted/40";
 
 const MEDIA_HEADER_CLASS = [
-  "mb-1.5 flex items-center justify-between gap-2 text-[11px]",
-  "font-medium uppercase tracking-wide text-muted-foreground",
+  "mb-2 flex items-center justify-between gap-2 text-[10px]",
+  "font-semibold uppercase tracking-wider text-muted-foreground/80",
 ].join(" ");
 
 const MEDIA_CAPTION_CLASS = [
@@ -277,7 +355,7 @@ function MediaStrip({
       : undefined;
 
   return (
-    <div className="border-t border-border/60 px-3.5 py-2.5">
+    <div className="border-t border-border/60 px-4 py-3">
       <div className={MEDIA_HEADER_CLASS}>
         <span>Media ({count})</span>
         <span className="font-normal normal-case">Click to inspect</span>
@@ -308,6 +386,78 @@ function MediaStrip({
   );
 }
 
+function LinkKindIcon({ kind }: { kind: BriefingLinkKind }) {
+  switch (kind) {
+    case "thread":
+      return <Icon name="MessageSquare" className={LINK_ICON_CLASS} />;
+    case "video":
+      return (
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+          data-link-icon="video"
+          className={LINK_ICON_CLASS}
+        >
+          <path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5" />
+          <rect x="2" y="6" width="14" height="12" rx="2" />
+        </svg>
+      );
+    case "image":
+      return (
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+          data-link-icon="image"
+          className={LINK_ICON_CLASS}
+        >
+          <rect width="18" height="18" x="3" y="3" rx="2" ry="2" />
+          <circle cx="9" cy="9" r="2" />
+          <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" />
+        </svg>
+      );
+    case "audio":
+      return (
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+          data-link-icon="audio"
+          className={LINK_ICON_CLASS}
+        >
+          <path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z" />
+          <path d="M16 9a5 5 0 0 1 0 6" />
+          <path d="M19.364 18.364a9 9 0 0 0 0-12.728" />
+        </svg>
+      );
+    case "pr":
+      return <Icon name="GitPullRequest" className={LINK_ICON_CLASS} />;
+    case "doc":
+      return <Icon name="FileText" className={LINK_ICON_CLASS} />;
+    case "code":
+      return <Icon name="Code" className={LINK_ICON_CLASS} />;
+    case "folder":
+      return <Icon name="Folder" className={LINK_ICON_CLASS} />;
+    case "file":
+      return <Icon name="File" className={LINK_ICON_CLASS} />;
+    case "external":
+      return <Icon name="ExternalLink" className={LINK_ICON_CLASS} />;
+  }
+}
+
 function BriefingLinkChip({
   link,
   threadLabel,
@@ -316,6 +466,7 @@ function BriefingLinkChip({
   threadLabel?: string;
 }) {
   const navigate = useBbNavigate();
+  const kind = inferLinkKind(link);
   if (link.threadId !== undefined) {
     const id = link.threadId;
     const text = link.label === "Thread" && threadLabel ? threadLabel : link.label;
@@ -323,17 +474,18 @@ function BriefingLinkChip({
       <button
         type="button"
         onClick={() => navigate.toThread(id)}
+        data-link-kind={kind}
         className={CHIP_CLASS}
       >
-        <Icon name="CornerDownRight" className="size-3 shrink-0 text-muted-foreground" />
+        <LinkKindIcon kind={kind} />
         <span className="truncate">{text}</span>
       </button>
     );
   }
   if (link.url !== undefined && isSafeExternalUrl(link.url)) {
     return (
-      <UrlLink href={link.url} className={CHIP_CLASS}>
-        <Icon name="ExternalLink" className="size-3 shrink-0 text-muted-foreground" />
+      <UrlLink href={link.url} data-link-kind={kind} className={CHIP_CLASS}>
+        <LinkKindIcon kind={kind} />
         <span className="truncate">{link.label}</span>
       </UrlLink>
     );
@@ -341,8 +493,9 @@ function BriefingLinkChip({
   if (link.path !== undefined) {
     const display = link.label !== link.path ? link.label : pathDisplayName(link.path);
     return (
-      <code className={PATH_CHIP_CLASS} title={link.path}>
-        {display}
+      <code className={PATH_CHIP_CLASS} data-link-kind={kind} title={link.path}>
+        <LinkKindIcon kind={kind} />
+        <span className="truncate">{display}</span>
       </code>
     );
   }
@@ -356,9 +509,9 @@ function ChecksStrip({ checks }: { checks: readonly BriefingCheck[] }) {
   );
 
   return (
-    <div className="border-t border-border/60 px-3.5 py-2.5">
+    <div className="border-t border-border/60 px-4 py-3">
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className="mr-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+        <span className={`mr-1 ${SECTION_LABEL_CLASS}`}>
           Checks
         </span>
         {checks.map((check, index) => {
@@ -432,7 +585,7 @@ function RolledHistory({
       : `Updated ${updateCount} times`;
 
   return (
-    <div className="border-t border-border/60 bg-muted/20 px-3.5 py-2">
+    <div className="border-t border-border/60 bg-muted/20 px-4 py-2">
       <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
         <span>{label}</span>
         {messages.length > 0 ? (
@@ -476,19 +629,32 @@ function WorkstreamRow({
   const links = itemLinks(item);
 
   return (
-    <li className="flex flex-col gap-1 text-sm">
-      <div className="flex flex-wrap items-center gap-2">
-        <span
-          aria-label={itemStyle.label}
-          title={itemStyle.label}
-          className={`size-2 shrink-0 rounded-full ${itemStyle.dotClass}`}
-        />
-        <span className="font-medium text-foreground">{item.name}</span>
-        <span className="text-[11px] text-muted-foreground">
-          {itemStyle.label}
-        </span>
+    <li className="flex items-start gap-2.5 py-2.5 first:pt-0 last:pb-0">
+      <span
+        aria-label={itemStyle.label}
+        title={itemStyle.label}
+        className={`mt-1.5 size-2 shrink-0 rounded-full ${itemStyle.dotClass}`}
+      />
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 leading-snug">
+          <span className="min-w-0 break-words text-[13px] font-semibold text-foreground">
+            {item.name}
+          </span>
+          {itemStyle.badgeClass !== undefined ? (
+            <span
+              className={`shrink-0 text-[10.5px] font-semibold uppercase tracking-wide ${itemStyle.badgeClass}`}
+            >
+              {itemStyle.label}
+            </span>
+          ) : null}
+        </div>
+        {item.summary !== "" ? (
+          <div className="text-xs leading-relaxed text-muted-foreground">
+            {renderInline(item.summary)}
+          </div>
+        ) : null}
         {links.length > 0 ? (
-          <div className="flex flex-wrap items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1.5 pt-1">
             {links.map((link, linkIndex) => (
               <BriefingLinkChip
                 key={`${link.label}-${linkIndex}`}
@@ -503,11 +669,6 @@ function WorkstreamRow({
           </div>
         ) : null}
       </div>
-      {item.summary !== "" ? (
-        <div className="pl-4 text-xs text-muted-foreground">
-          {renderInline(item.summary)}
-        </div>
-      ) : null}
     </li>
   );
 }
@@ -537,14 +698,14 @@ export function BriefingCard({
       data-briefing-id={briefing.id}
       className={CARD_CLASS}
     >
-      <div className="flex flex-col gap-2 px-3.5 py-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-2">
-            <h3 className="min-w-0 truncate text-sm font-semibold text-foreground">
+      <div className="flex flex-col gap-2 bg-muted/15 px-4 py-3.5">
+        <div className="flex items-start justify-between gap-2.5">
+          <div className="flex min-w-0 items-baseline gap-2">
+            <h3 className="min-w-0 break-words text-base font-semibold leading-snug tracking-tight text-foreground">
               {data.title}
             </h3>
             {briefing.updateCount > 1 ? (
-              <span className="shrink-0 text-[11px] text-muted-foreground">
+              <span className="shrink-0 text-[11px] font-medium text-muted-foreground">
                 v{briefing.updateCount}
               </span>
             ) : null}
@@ -559,13 +720,13 @@ export function BriefingCard({
         </div>
 
         {data.summary ? (
-          <div className="text-sm text-muted-foreground">
+          <div className="text-[13px] leading-relaxed text-muted-foreground">
             {renderInline(data.summary)}
           </div>
         ) : null}
 
         {progress !== null ? (
-          <div className="flex items-center gap-2.5 pt-0.5">
+          <div className="flex items-center gap-2.5 pt-1">
             <div
               role="progressbar"
               aria-valuenow={progress.done}
@@ -591,13 +752,13 @@ export function BriefingCard({
         <div
           role="region"
           aria-label="Needs your input"
-          className="border-t border-border/60 border-l-2 border-l-amber-500/70 bg-muted/30 px-3.5 py-2.5"
+          className="border-t border-border/60 border-l-2 border-l-amber-500/70 bg-amber-500/[0.04] px-4 py-3"
         >
           <div className={NEEDS_YOU_HEADING}>
             <Icon name="AlertCircle" className="size-3.5 shrink-0" />
             Needs you
           </div>
-          <ol className="list-decimal space-y-1 pl-4 text-sm text-foreground">
+          <ol className="list-decimal space-y-1.5 pl-4 text-[13px] leading-relaxed text-foreground">
             {data.needsYou.map((question, index) => (
               <li key={index} className="min-w-0">
                 {renderInline(question)}
@@ -608,11 +769,11 @@ export function BriefingCard({
       ) : null}
 
       {data.items.length > 0 ? (
-        <div className="border-t border-border/60 px-3.5 py-2.5">
-          <div className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+        <div className="border-t border-border/60 px-4 py-3">
+          <div className={`mb-2.5 ${SECTION_LABEL_CLASS}`}>
             Workstreams
           </div>
-          <ul className="space-y-2">
+          <ul className="divide-y divide-border/50">
             {data.items.map((item, index) => (
               <WorkstreamRow
                 key={`${item.name}-${index}`}

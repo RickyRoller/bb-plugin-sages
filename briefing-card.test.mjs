@@ -40,7 +40,7 @@ const { fireEvent } = await import("@testing-library/react");
 const { loadPluginApp, renderSlot } =
   await import("@get-bb/plugin-sdk/testing/app");
 const { definePluginApp } = await import("@get-bb/plugin-sdk/app");
-const { BriefingCard } = await import("./briefing-card.tsx");
+const { BriefingCard, inferLinkKind } = await import("./briefing-card.tsx");
 
 const sampleBriefing = {
   id: "bf_12345678",
@@ -158,6 +158,24 @@ test("BriefingCard renders sections, toggles details/history, and navigates thre
     assert.match(text, /Approve toast copy for empty note state\?/);
     assert.match(text, /PR #41800/);
     assert.match(text, /Updated from 2 reports/);
+    // Workstreams show a status dot without redundant text for normal states,
+    // while exception states (blocked/failed) still surface a text label.
+    const workstreamRows = Array.from(slot.container.querySelectorAll("ul > li"));
+    assert.equal(workstreamRows.length, 2);
+    assert.ok(workstreamRows[0].querySelector('span[aria-label="done"]'));
+    assert.equal(
+      Array.from(workstreamRows[0].querySelectorAll("span")).some(
+        (el) => el.textContent === "done",
+      ),
+      false,
+    );
+    assert.ok(workstreamRows[1].querySelector('span[aria-label="blocked"]'));
+    assert.equal(
+      Array.from(workstreamRows[1].querySelectorAll("span")).some(
+        (el) => el.textContent === "blocked",
+      ),
+      true,
+    );
     const pathChips = Array.from(slot.container.querySelectorAll("code[title]"));
     assert.deepEqual(
       pathChips.map((el) => [el.textContent, el.getAttribute("title")]),
@@ -263,6 +281,121 @@ test("BriefingCard omits optional sections cleanly for a minimal single-turn rep
     assert.doesNotMatch(text, /Show history/);
     assert.doesNotMatch(text, /Details/);
     assert.doesNotMatch(text, /Media \(/);
+  } finally {
+    slot.unmount();
+  }
+});
+
+test("BriefingCard renders link-type icons for videos, images, PRs, docs, code, and threads", async () => {
+  assert.equal(
+    inferLinkKind({ label: "Playblast", url: "https://example.com/clip.mp4?v=1" }),
+    "video",
+  );
+  assert.equal(
+    inferLinkKind({ label: "Demo", url: "https://youtu.be/abc123" }),
+    "video",
+  );
+  assert.equal(
+    inferLinkKind({ label: "Shot", path: "/tmp/render/keyframe_start.png" }),
+    "image",
+  );
+  assert.equal(
+    inferLinkKind({ label: "SFX", url: "https://example.com/hit.wav" }),
+    "audio",
+  );
+  assert.equal(
+    inferLinkKind({ label: "PR #12", url: "https://github.com/org/repo/pull/12" }),
+    "pr",
+  );
+  assert.equal(
+    inferLinkKind({ label: "Notes", path: "/repo/README.md" }),
+    "doc",
+  );
+  assert.equal(
+    inferLinkKind({ label: "server.ts", path: "/repo/server.ts" }),
+    "code",
+  );
+  assert.equal(
+    inferLinkKind({ label: "Renders", path: "/repo/Renders/" }),
+    "folder",
+  );
+  assert.equal(
+    inferLinkKind({ label: "Thread", threadId: "thr_abc" }),
+    "thread",
+  );
+  assert.equal(
+    inferLinkKind({ label: "Site", url: "https://example.com/status" }),
+    "external",
+  );
+
+  const mediaLinksBriefing = {
+    ...sampleBriefing,
+    data: {
+      ...sampleBriefing.data,
+      items: [
+        {
+          name: "Stage 1 · Unsheathe",
+          status: "done",
+          summary: "Merged to main.",
+          threadId: "thr_anim1",
+          links: [
+            {
+              label: "Iso Playblast",
+              url: "https://suzamaki--8769.getbb.app/anim/iso.mp4",
+            },
+            {
+              label: "PR #42",
+              url: "https://github.com/org/repo/pull/42",
+            },
+            {
+              label: "Keyframe",
+              path: "/repo/keyframe.png",
+            },
+            {
+              label: "README",
+              path: "/repo/README.md",
+            },
+            {
+              label: "server.ts",
+              path: "/repo/server.ts",
+            },
+          ],
+        },
+      ],
+    },
+  };
+
+  const app = await makeTestApp({
+    briefing: mediaLinksBriefing,
+    rolledMessages: [],
+    renderInline: (text) => React.createElement("span", null, text),
+    renderRolledMessage: (msg) => React.createElement("div", null, msg.text),
+  });
+  const slot = renderSlot(app.appOverlays[0], {});
+  try {
+    const videoLink = slot.container.querySelector('[data-link-kind="video"]');
+    assert.ok(videoLink, "video link should have data-link-kind=video");
+    assert.ok(videoLink.querySelector('svg[data-link-icon="video"]'));
+
+    const prLink = slot.container.querySelector('[data-link-kind="pr"]');
+    assert.ok(prLink, "PR link should have data-link-kind=pr");
+    assert.ok(prLink.querySelector('[data-icon="GitPullRequest"]'));
+
+    const threadLink = slot.container.querySelector('[data-link-kind="thread"]');
+    assert.ok(threadLink, "thread link should have data-link-kind=thread");
+    assert.ok(threadLink.querySelector('[data-icon="MessageSquare"]'));
+
+    const imageLink = slot.container.querySelector('[data-link-kind="image"]');
+    assert.ok(imageLink, "image path should have data-link-kind=image");
+    assert.ok(imageLink.querySelector('svg[data-link-icon="image"]'));
+
+    const docLink = slot.container.querySelector('[data-link-kind="doc"]');
+    assert.ok(docLink, "doc path should have data-link-kind=doc");
+    assert.ok(docLink.querySelector('[data-icon="FileText"]'));
+
+    const codeLink = slot.container.querySelector('[data-link-kind="code"]');
+    assert.ok(codeLink, "code path should have data-link-kind=code");
+    assert.ok(codeLink.querySelector('[data-icon="Code"]'));
   } finally {
     slot.unmount();
   }
