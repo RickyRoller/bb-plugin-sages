@@ -572,3 +572,37 @@ test("BoundedComposerBox caps composer height and tracks chrome height via Resiz
   }
   assert.equal(observers[0]?.disconnected, true);
 });
+
+test("ErrorLine supports Retry and Dismiss actions", async () => {
+  const React = await import("react");
+  const { ErrorLine } = await import("./app.tsx");
+  let retried = 0;
+  let dismissed = 0;
+  function Probe() {
+    return React.createElement(ErrorLine, {
+      error: "Failed to fetch",
+      onRetry: () => {
+        retried += 1;
+      },
+      onDismiss: () => {
+        dismissed += 1;
+      },
+    });
+  }
+  const probeApp = await loadPluginApp(
+    definePluginApp((a) =>
+      a.slots.experimental_appOverlay({ id: "error-line", component: Probe }),
+    ),
+  );
+  const slot = renderSlot(probeApp.appOverlays[0], {}, { sdk, rpc: {} });
+  try {
+    const alert = slot.getByRole("alert");
+    assert.match(alert.textContent ?? "", /Failed to fetch/);
+    fireEvent.click(slot.getByRole("button", { name: "Retry" }));
+    fireEvent.click(slot.getByRole("button", { name: "Dismiss error" }));
+    assert.equal(retried, 1);
+    assert.equal(dismissed, 1);
+  } finally {
+    slot.unmount();
+  }
+});

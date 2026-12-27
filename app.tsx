@@ -63,6 +63,7 @@ import {
 import { EndFollower } from "./scroll-follow";
 import { PANEL_PATH, toSage } from "./navigation";
 import { SageHeaderTitle } from "./sage-switcher";
+import { SageOptionsMenu } from "./sage-options-menu";
 import { parseSystemIssueWorkLine } from "./system-issue";
 import { SpecialistsLine } from "./specialists-line";
 
@@ -71,20 +72,49 @@ function useSages() {
   const rpc = useRpc<typeof rpcContract>();
   const [sages, setSages] = useState<Sage[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const loadedRef = useRef(false);
+  const inFlightRef = useRef(false);
   const report = useCallback((cause: unknown) => {
     setError(cause instanceof Error ? cause.message : String(cause));
   }, []);
+  const clearError = useCallback(() => setError(null), []);
   const refetch = useCallback(() => {
-    rpc.call("sages_list").then((result) => {
-      setSages(result.sages);
-      setError(null);
-    }, report);
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    rpc.call("sages_list").then(
+      (result) => {
+        inFlightRef.current = false;
+        loadedRef.current = true;
+        setSages(result.sages);
+        setError(null);
+      },
+      (cause: unknown) => {
+        inFlightRef.current = false;
+        // Only surface load failures when nothing is loaded yet; transient
+        // background refresh errors (e.g. plugin reload or network blip)
+        // recover automatically on the next event or focus.
+        if (!loadedRef.current) report(cause);
+      },
+    );
   }, [rpc, report]);
   useEffect(() => {
     refetch();
   }, [refetch]);
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refetch();
+    };
+    window.addEventListener("focus", refetch);
+    window.addEventListener("online", refetch);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("focus", refetch);
+      window.removeEventListener("online", refetch);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [refetch]);
   useRealtime("sages-changed", refetch);
-  return { rpc, sages, error, report, refetch };
+  return { rpc, sages, error, report, clearError, refetch };
 }
 
 type SageFields = Pick<
@@ -228,11 +258,49 @@ function Notice({ children }: { children: ReactNode }) {
   );
 }
 
-function ErrorLine({ error }: { error: string | null }) {
-  return error === null ? null : (
-    <p role="alert" className="text-sm text-destructive">
-      {error}
-    </p>
+export function ErrorLine({
+  error,
+  onDismiss,
+  onRetry,
+}: {
+  error: string | null;
+  onDismiss?: () => void;
+  onRetry?: () => void;
+}) {
+  if (error === null) return null;
+  return (
+    <div
+      role="alert"
+      className="flex items-start justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+    >
+      <span className="min-w-0 break-words">{error}</span>
+      {onRetry !== undefined || onDismiss !== undefined ? (
+        <div className="flex shrink-0 items-center gap-1">
+          {onRetry === undefined ? null : (
+            <Button
+              type="button"
+              variant="ghost"
+              className="h-6 px-2 text-xs text-destructive hover:bg-destructive/15 hover:text-destructive"
+              onClick={onRetry}
+            >
+              Retry
+            </Button>
+          )}
+          {onDismiss === undefined ? null : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="size-6 text-destructive hover:bg-destructive/15 hover:text-destructive"
+              aria-label="Dismiss error"
+              onClick={onDismiss}
+            >
+              <Icon name="X" className="size-3.5" />
+            </Button>
+          )}
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -265,7 +333,7 @@ function SummaryAlert({ sages }: { sages: Sage[] }) {
 }
 
 function SageList() {
-  const { rpc, sages: all, error, report } = useSages();
+  const { rpc, sages: all, error, report, clearError, refetch } = useSages();
   // An Envoy's chat is listed with the Envoys.
   const sages = all?.filter((sage) => sage.envoyId == null) ?? null;
   const projects = useProjects();
@@ -300,7 +368,11 @@ function SageList() {
             }
           }}
         />
-        <ErrorLine error={error} />
+        <ErrorLine
+          error={error}
+          onRetry={sages === null ? refetch : undefined}
+          onDismiss={sages === null ? undefined : clearError}
+        />
         {sages === null ? null : <SummaryAlert sages={sages} />}
         {sages === null ? (
           <Notice>Loading sages…</Notice>
@@ -447,18 +519,29 @@ function useHistory(sageId: string, total: number) {
 function useBriefings(
   sageId: string,
   total: number,
-  onError: (cause: unknown) => void,
 ): BriefingWithHistory[] {
   const rpc = useRpc<typeof rpcContract>();
   const [briefings, setBriefings] = useState<BriefingWithHistory[]>([]);
   const refetch = useCallback(() => {
     rpc
       .call("sages_briefings", { id: sageId })
-      .then((result) => setBriefings(result.briefings), onError);
-  }, [rpc, sageId, onError]);
+      .then((result) => setBriefings(result.briefings))
+      .catch(() => {});
+  }, [rpc, sageId]);
   useEffect(() => {
     refetch();
   }, [refetch, total]);
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refetch();
+    };
+    window.addEventListener("online", refetch);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("online", refetch);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [refetch]);
   useRealtime("sages-changed", refetch);
   return briefings;
 }
@@ -1324,7 +1407,7 @@ function Outbox({
 }
 
 function SageChat({ sageId }: { sageId: string }) {
-  const { rpc, sages, error, report } = useSages();
+  const { rpc, sages, error, report, clearError, refetch } = useSages();
   const navigate = useBbNavigate();
   const [editing, setEditing] = useState(false);
   const [branching, setBranching] = useState(false);
@@ -1346,8 +1429,8 @@ function SageChat({ sageId }: { sageId: string }) {
       (latestI !== null &&
         (sage.lastSeenI === null || sage.lastSeenI < latestI)));
   useEffect(() => {
-    if (needsSeen) rpc.call("sages_seen", { id: sageId }).catch(report);
-  }, [needsSeen, latestI, rpc, sageId, report]);
+    if (needsSeen) rpc.call("sages_seen", { id: sageId }).catch(() => {});
+  }, [needsSeen, latestI, rpc, sageId]);
   // An acolyte's way back is its lead; an Envoy's, the Envoys.
   const toList = () =>
     sage?.envoyId != null
@@ -1356,7 +1439,7 @@ function SageChat({ sageId }: { sageId: string }) {
         ? navigate.toPluginPanel(PANEL_PATH)
         : toSage(navigate, sage.parentId);
   const history = useHistory(sageId, totalMessages);
-  const briefings = useBriefings(sageId, totalMessages, report);
+  const briefings = useBriefings(sageId, totalMessages);
   // would reflow the page for nothing. A new turn replaces it once loaded.
   const [shown, setShown] = useState<Turn | null>(null);
   const [outgoing, setOutgoing] = useState<Outgoing[]>([]);
@@ -1393,7 +1476,7 @@ function SageChat({ sageId }: { sageId: string }) {
   if (sages === null) {
     return (
       <div className="p-4">
-        <ErrorLine error={error} />
+        <ErrorLine error={error} onRetry={refetch} />
         {error === null ? <Notice>Loading sage…</Notice> : null}
       </div>
     );
@@ -1607,48 +1690,17 @@ function SageChat({ sageId }: { sageId: string }) {
           isAcolyte={isAcolyte}
           isEnvoy={sage.envoyId != null}
         />
-        {sage.envoyId != null ? null : <>
-        {isAcolyte && sage.archivedAt === null && !sage.closing ? (
-          <Button
-            variant="ghost"
-            size="icon"
-            className="size-7"
-            aria-label="Close acolyte"
-            onClick={() => setAskingClose((current) => !current)}
-          >
-            <Icon name="Archive" className="size-4" />
-          </Button>
-        ) : null}
-        {isAcolyte ? null : (
-          <Button
-            variant="ghost"
-            size="icon"
-            className="size-7"
-            aria-label="New acolyte"
-            onClick={() => setBranching((current) => !current)}
-          >
-            <Icon name="GitBranch" className="size-4" />
-          </Button>
+        {sage.envoyId != null ? null : (
+          <SageOptionsMenu
+            sageId={sage.id}
+            isAcolyte={isAcolyte}
+            canClose={isAcolyte && sage.archivedAt === null && !sage.closing}
+            onNewAcolyte={() => setBranching((current) => !current)}
+            onCloseAcolyte={() => setAskingClose((current) => !current)}
+            onEdit={() => setEditing((current) => !current)}
+            onDelete={remove}
+          />
         )}
-        <Button
-          variant="ghost"
-          size="icon"
-          className="size-7"
-          aria-label="Edit sage"
-          onClick={() => setEditing((current) => !current)}
-        >
-          <Icon name="Edit" className="size-4" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="size-7"
-          aria-label="Delete sage"
-          onClick={remove}
-        >
-          <Icon name="Trash2" className="size-4" />
-        </Button>
-        </>}
       </header>
       {sage.envoyId != null ? <EnvoyChatBar envoyId={sage.envoyId} /> : null}
       {sage.stats.failing === null ? null : (
@@ -1665,7 +1717,7 @@ function SageChat({ sageId }: { sageId: string }) {
       ) : null}
       {error === null ? null : (
         <div className="px-4 pt-2">
-          <ErrorLine error={error} />
+          <ErrorLine error={error} onDismiss={clearError} />
         </div>
       )}
       {editing ? (

@@ -49,6 +49,7 @@ const { loadPluginApp, renderSlot } =
   await import("@get-bb/plugin-sdk/testing/app");
 const { definePluginApp } = await import("@get-bb/plugin-sdk/app");
 const { SageHeaderTitle } = await import("./sage-switcher.tsx");
+const { SageOptionsMenu } = await import("./sage-options-menu.tsx");
 
 const makeSage = (id, name, extra = {}) => ({
   id,
@@ -207,5 +208,134 @@ test("standalone sage without acolytes and Envoy chats render a plain title", as
     assert.equal(envoy.container.textContent.trim(), "Ship fix");
   } finally {
     envoy.unmount();
+  }
+});
+
+function renderOptions(props) {
+  return loadPluginApp(
+    definePluginApp((app) => {
+      app.slots.experimental_appOverlay({
+        id: "sage-options-test",
+        component: () => React.createElement(SageOptionsMenu, props),
+      });
+    }),
+  ).then((app) => renderSlot(app.appOverlays[0], {}));
+}
+
+const optionsMenu = () => document.querySelector("[data-sage-options-menu]");
+
+test("SageOptionsMenu collapses lead sage actions into an options popover", async () => {
+  const calls = [];
+  const slot = await renderOptions({
+    sageId: "sage-1",
+    isAcolyte: false,
+    canClose: false,
+    onNewAcolyte: () => calls.push("new"),
+    onCloseAcolyte: () => calls.push("close"),
+    onEdit: () => calls.push("edit"),
+    onDelete: () => calls.push("delete"),
+  });
+  try {
+    const trigger = slot.container.querySelector('button[aria-label="Sage options"]');
+    assert.ok(trigger);
+    assert.equal(optionsMenu(), null);
+
+    await act(async () => {
+      fireEvent.click(trigger);
+    });
+    await waitFor(() => assert.ok(optionsMenu()));
+
+    const labels = Array.from(optionsMenu().querySelectorAll('[role="menuitem"]')).map(
+      (each) => each.textContent.trim(),
+    );
+    assert.deepEqual(labels, ["New acolyte", "Edit", "Delete"]);
+
+    await act(async () => {
+      fireEvent.click(buttonIn(optionsMenu(), "New acolyte"));
+    });
+    assert.deepEqual(calls, ["new"]);
+    await waitFor(() => assert.equal(optionsMenu(), null));
+
+    await act(async () => {
+      fireEvent.click(trigger);
+    });
+    await waitFor(() => assert.ok(optionsMenu()));
+    await act(async () => {
+      fireEvent.click(buttonIn(optionsMenu(), "Edit"));
+    });
+    assert.deepEqual(calls, ["new", "edit"]);
+    await waitFor(() => assert.equal(optionsMenu(), null));
+
+    await act(async () => {
+      fireEvent.click(trigger);
+    });
+    await waitFor(() => assert.ok(optionsMenu()));
+    await act(async () => {
+      fireEvent.click(buttonIn(optionsMenu(), "Delete"));
+    });
+    assert.deepEqual(calls, ["new", "edit", "delete"]);
+    await waitFor(() => assert.equal(optionsMenu(), null));
+  } finally {
+    slot.unmount();
+  }
+});
+
+test("SageOptionsMenu shows Close acolyte for open acolytes and hides it when closed", async () => {
+  const calls = [];
+  const openAcolyte = await renderOptions({
+    sageId: "aco-1",
+    isAcolyte: true,
+    canClose: true,
+    onNewAcolyte: () => calls.push("new"),
+    onCloseAcolyte: () => calls.push("close"),
+    onEdit: () => calls.push("edit"),
+    onDelete: () => calls.push("delete"),
+  });
+  try {
+    const trigger = openAcolyte.container.querySelector(
+      'button[aria-label="Acolyte options"]',
+    );
+    assert.ok(trigger);
+    await act(async () => {
+      fireEvent.click(trigger);
+    });
+    await waitFor(() => assert.ok(optionsMenu()));
+    const labels = Array.from(optionsMenu().querySelectorAll('[role="menuitem"]')).map(
+      (each) => each.textContent.trim(),
+    );
+    assert.deepEqual(labels, ["Close acolyte", "Edit", "Delete"]);
+
+    await act(async () => {
+      fireEvent.click(buttonIn(optionsMenu(), "Close acolyte"));
+    });
+    assert.deepEqual(calls, ["close"]);
+    await waitFor(() => assert.equal(optionsMenu(), null));
+  } finally {
+    openAcolyte.unmount();
+  }
+
+  const archivedAcolyte = await renderOptions({
+    sageId: "aco-2",
+    isAcolyte: true,
+    canClose: false,
+    onNewAcolyte: () => {},
+    onCloseAcolyte: () => {},
+    onEdit: () => {},
+    onDelete: () => {},
+  });
+  try {
+    const trigger = archivedAcolyte.container.querySelector(
+      'button[aria-label="Acolyte options"]',
+    );
+    await act(async () => {
+      fireEvent.click(trigger);
+    });
+    await waitFor(() => assert.ok(optionsMenu()));
+    const labels = Array.from(optionsMenu().querySelectorAll('[role="menuitem"]')).map(
+      (each) => each.textContent.trim(),
+    );
+    assert.deepEqual(labels, ["Edit", "Delete"]);
+  } finally {
+    archivedAcolyte.unmount();
   }
 });

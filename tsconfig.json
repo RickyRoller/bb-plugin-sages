@@ -49,6 +49,7 @@
     "app.tsx",
     "navigation.ts",
     "sage-switcher.tsx",
+    "sage-options-menu.tsx",
     "system-issue.ts",
     "system-issue.test.ts",
     "specialists-line.tsx",
