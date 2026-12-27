@@ -48,6 +48,7 @@
     "prompts.ts",
     "app.tsx",
     "navigation.ts",
+    "sage-switcher.tsx",
     "specialists-line.tsx",
     "components",
     "lib",

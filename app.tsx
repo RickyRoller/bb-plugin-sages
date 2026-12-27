@@ -62,6 +62,7 @@ import {
 } from "./outbox";
 import { EndFollower } from "./scroll-follow";
 import { PANEL_PATH, toSage } from "./navigation";
+import { SageHeaderTitle } from "./sage-switcher";
 import { SpecialistsLine } from "./specialists-line";
 
 /** The sage list, kept current by the server's "sages-changed" signal. */
@@ -1456,6 +1457,16 @@ function SageChat({ sageId }: { sageId: string }) {
   const openAcolytes = [...acolytes.values()].filter(
     (acolyte) => acolyte.archivedAt === null,
   );
+  const switcherLead = isAcolyte ? parent : sage;
+  const switcherAcolytes = isAcolyte
+    ? parent === undefined
+      ? []
+      : sages.filter(
+          (candidate) =>
+            candidate.parentId === parent.id &&
+            (candidate.archivedAt === null || candidate.id === sage.id),
+        )
+    : openAcolytes;
   const remove = () => {
     if (
       !window.confirm(
@@ -1520,9 +1531,11 @@ function SageChat({ sageId }: { sageId: string }) {
               Envoy
             </span>
           ) : null}
-          <div className="min-w-0 shrink truncate text-sm font-medium">
-            {sage.name}
-          </div>
+          <SageHeaderTitle
+            sage={sage}
+            lead={switcherLead}
+            acolytes={switcherAcolytes}
+          />
           <SpecialistsLine
             sage={sage}
             acolytes={isAcolyte ? [] : openAcolytes}
