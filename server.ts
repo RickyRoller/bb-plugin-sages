@@ -129,11 +129,19 @@ const specialistRunSchema = z.object({
   threadId: z.string(),
   name: z.string(),
   model: z.string().nullable(),
+  title: z.string().nullable().optional(),
   status: z.enum(["running", "done", "failed"]),
   startedAt: z.number(),
   endedAt: z.number().nullable(),
 });
 export type SpecialistRun = z.infer<typeof specialistRunSchema>;
+const appearanceColorsSchema = z.object({
+  projectColor: z.string(),
+  branchColor: z.string(),
+  threadColor: z.string(),
+  childThreadColor: z.string(),
+});
+export type AppearanceColors = z.infer<typeof appearanceColorsSchema>;
 const listedSageSchema = sageSchema.extend({
   stats: statsSchema,
   specialists: z.array(specialistRunSchema),
@@ -218,6 +226,10 @@ export const rpcContract = defineRpcContract({
         }),
       ),
     }),
+  },
+  sages_appearance: {
+    input: z.null(),
+    output: appearanceColorsSchema,
   },
   sages_list: {
     input: z.null(),
@@ -2012,13 +2024,67 @@ export default async function plugin(bb: BbPluginApi) {
         (project) => ({ id: project.id, name: project.name }),
       ),
     }),
-    sages_list: () => ({
-      sages: sages.map((sage) => ({
-        ...sage,
-        stats: chatOf(sage.id).stats(),
-        specialists: specialistRuns(sage.id),
-      })),
-    }),
+    sages_appearance: async () => {
+      try {
+        const result = await bb.sdk.plugins.callRpc({
+          pluginId: "sidebar-thread-details",
+          method: "getAppearance",
+          input: {},
+          outputSchema: z.looseObject({
+            projectColor: z.string(),
+            branchColor: z.string(),
+            threadColor: z.string(),
+            childThreadColor: z.string(),
+          }),
+        });
+        return {
+          projectColor: result.projectColor,
+          branchColor: result.branchColor,
+          threadColor: result.threadColor,
+          childThreadColor: result.childThreadColor,
+        };
+      } catch {
+        return {
+          projectColor: "",
+          branchColor: "",
+          threadColor: "",
+          childThreadColor: "",
+        };
+      }
+    },
+    sages_list: async () => {
+      const runsBySage = new Map(
+        sages.map((sage) => [sage.id, specialistRuns(sage.id)]),
+      );
+      const threadIds = [
+        ...new Set(
+          [...runsBySage.values()].flatMap((runs) =>
+            runs.map((run) => run.threadId),
+          ),
+        ),
+      ];
+      const titles = new Map<string, string | null>();
+      if (threadIds.length > 0) {
+        const fetched = await Promise.allSettled(
+          threadIds.map((threadId) => bb.sdk.threads.get({ threadId })),
+        );
+        fetched.forEach((result, index) => {
+          if (result.status === "fulfilled") {
+            titles.set(threadIds[index]!, result.value.title ?? null);
+          }
+        });
+      }
+      return {
+        sages: sages.map((sage) => ({
+          ...sage,
+          stats: chatOf(sage.id).stats(),
+          specialists: (runsBySage.get(sage.id) ?? []).map((run) => ({
+            ...run,
+            title: titles.get(run.threadId) ?? run.title ?? null,
+          })),
+        })),
+      };
+    },
     sages_create: (input) => createUnder(input),
     sages_update: async ({ id, parentId, ...patch }) => {
       if (parentId !== undefined) await moveSage(id, parentId);
