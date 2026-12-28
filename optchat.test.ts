@@ -155,3 +155,51 @@ test("a failing compactor backs off, holds no message up, and reports it", async
   assert.equal(chat.stats().pending, 0);
   chat.dispose();
 });
+
+test("append resyncs when another Chat instance writes to SQLite during a reload overlap", async () => {
+  const { db, chat: first } = open(async () => "summary");
+  first.append("user", "zero");
+  // Simulate a second Chat instance initialized before an overlapping write.
+  const second = new Chat(db, "s1", async () => "summary");
+  first.append("work", "one from old instance");
+  // Second instance had cached count=1, DB now has 2 rows (0, 1).
+  const ids = second.append("user", "two from new instance");
+  assert.deepEqual(ids, [2]);
+  assert.equal(second.stats().messages, 3);
+  assert.equal(second.zoom(1, 1), "work: one from old instance");
+  assert.equal(second.zoom(2, 1), "user: two from new instance");
+  assert.match(second.render(), /1\+1\|work: one from old instance/);
+  assert.match(second.render(), /2\+1\|user: two from new instance/);
+  first.dispose();
+  second.dispose();
+});
+
+test("compaction does not throw when another instance already wrote the same node", async () => {
+  let releaseFirst!: () => void;
+  let releaseSecond!: () => void;
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const secondGate = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  const db = new Database(":memory:");
+  for (const statement of MIGRATIONS) db.exec(statement);
+  const first = new Chat(db, "s1", async () => {
+    await firstGate;
+    return "user: from first";
+  });
+  first.append("user", "z".repeat(2000));
+  const second = new Chat(db, "s1", async () => {
+    await secondGate;
+    return "user: from second";
+  });
+  releaseFirst();
+  await first.settled();
+  releaseSecond();
+  await second.settled();
+  assert.equal(second.stats().pending, 0);
+  assert.equal(second.zoom(0, 1), `user: ${"z".repeat(2000)}`);
+  first.dispose();
+  second.dispose();
+});

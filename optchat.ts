@@ -147,12 +147,17 @@ export interface ChatStats {
 }
 
 export class Chat {
-  private count: number;
-  private state: ViewState;
+  private count = 0;
+  private state: ViewState = {
+    view: [],
+    shrinking: false,
+    compactionView: [],
+    compactionShrinking: false,
+  };
   /** Messages without a node yet, ascending. */
-  private unbuilt: number[];
+  private unbuilt: number[] = [];
   /** Merges whose two halves are built, waiting for a call. */
-  private merges: Ref[];
+  private merges: Ref[] = [];
   private failedMessages = new Set<number>();
   private failedMerges: Ref[] = [];
   /** Tries failed calls again after a pause, so a quiet chat still heals. */
@@ -170,7 +175,16 @@ export class Chat {
   private waiters: (() => void)[] = [];
   private abort = new AbortController();
   private sql: Record<
-    "message" | "addMessage" | "node" | "addNode" | "saveView" | "history",
+    | "message"
+    | "addMessage"
+    | "countMessages"
+    | "node"
+    | "addNode"
+    | "loadView"
+    | "saveView"
+    | "unbuiltMessages"
+    | "pendingMerges"
+    | "history",
     Database.Statement
   >;
 
@@ -197,28 +211,51 @@ export class Chat {
       addMessage: db.prepare(
         "INSERT INTO messages (sage, i, kind, text, date) VALUES (?, ?, ?, ?, ?)",
       ),
+      countMessages: db.prepare(
+        "SELECT COALESCE(MAX(i) + 1, 0) AS count FROM messages WHERE sage = ?",
+      ),
       node: db.prepare(
         "SELECT text FROM nodes WHERE sage = ? AND l = ? AND i = ?",
       ),
       addNode: db.prepare(
-        "INSERT INTO nodes (sage, l, i, text) VALUES (?, ?, ?, ?)",
+        "INSERT INTO nodes (sage, l, i, text) VALUES (?, ?, ?, ?) ON CONFLICT (sage, l, i) DO NOTHING",
       ),
+      loadView: db.prepare("SELECT state FROM views WHERE sage = ?"),
       saveView: db.prepare(
         "INSERT INTO views (sage, state) VALUES (?, ?) ON CONFLICT (sage) DO UPDATE SET state = excluded.state",
+      ),
+      unbuiltMessages: db.prepare(
+        "SELECT i FROM messages m WHERE sage = ? AND NOT EXISTS (SELECT 1 FROM nodes WHERE sage = m.sage AND l = 0 AND i = m.i) ORDER BY i",
+      ),
+      pendingMerges: db.prepare(
+        `SELECT a.l + 1 AS l, a.i / 2 AS i FROM nodes a
+         JOIN nodes b ON b.sage = a.sage AND b.l = a.l AND b.i = a.i + 1
+         WHERE a.sage = ? AND a.i % 2 = 0 AND NOT EXISTS
+           (SELECT 1 FROM nodes WHERE sage = a.sage AND l = a.l + 1 AND i = a.i / 2)
+         ORDER BY a.l, a.i`,
       ),
       history: db.prepare(
         "SELECT i, kind, text, date FROM messages WHERE sage = ? AND kind IN ('user', 'sage', 'work', 'acolyte') AND i < ? ORDER BY i DESC LIMIT ?",
       ),
     };
-    const { count } = db
-      .prepare("SELECT COUNT(*) AS count FROM messages WHERE sage = ?")
-      .get(sage) as { count: number };
-    this.count = count;
+    this.loadFromDb();
+    this.pump();
+  }
+
+  private dbMessageCount(): number {
+    const { count } = this.sql.countMessages.get(this.sage) as {
+      count: number;
+    };
+    return count;
+  }
+
+  private loadFromDb(): void {
+    this.count = this.dbMessageCount();
     // The view is loaded, never rebuilt from the log: a rebuilt view differs
     // from the live one and every cached prefix of it dies.
-    const saved = db
-      .prepare("SELECT state FROM views WHERE sage = ?")
-      .get(sage) as { state: string } | undefined;
+    const saved = this.sql.loadView.get(this.sage) as
+      | { state: string }
+      | undefined;
     this.state =
       saved === undefined
         ? {
@@ -228,48 +265,48 @@ export class Chat {
             compactionShrinking: false,
           }
         : (JSON.parse(saved.state) as ViewState);
-    // The one scan for work, at load. After it, ready nodes are queued as
-    // their inputs get built.
+    // Scan for work at load or after resyncing with external writes.
     this.unbuilt = (
-      db
-        .prepare(
-          "SELECT i FROM messages m WHERE sage = ? AND NOT EXISTS (SELECT 1 FROM nodes WHERE sage = m.sage AND l = 0 AND i = m.i) ORDER BY i",
-        )
-        .all(sage) as { i: number }[]
+      this.sql.unbuiltMessages.all(this.sage) as { i: number }[]
     ).map((row) => row.i);
     this.merges = (
-      db
-        .prepare(
-          `SELECT a.l + 1 AS l, a.i / 2 AS i FROM nodes a
-           JOIN nodes b ON b.sage = a.sage AND b.l = a.l AND b.i = a.i + 1
-           WHERE a.sage = ? AND a.i % 2 = 0 AND NOT EXISTS
-             (SELECT 1 FROM nodes WHERE sage = a.sage AND l = a.l + 1 AND i = a.i / 2)
-           ORDER BY a.l, a.i`,
-        )
-        .all(sage) as { l: number; i: number }[]
+      this.sql.pendingMerges.all(this.sage) as { l: number; i: number }[]
     ).map((row): Ref => [row.l, row.i]);
-    this.pump();
   }
 
   /** Logs one message, split in several when long. Returns their ids. */
   append(kind: Kind, text: string, date = new Date().toISOString()): number[] {
+    const parts = split(kind, text);
+    if (parts.length === 0) return [];
     const ids: number[] = [];
-    this.db.transaction(() => {
-      for (const part of split(kind, text)) {
-        const i = this.count;
-        this.sql.addMessage.run(this.sage, i, kind, part, date);
-        this.count += 1;
-        ids.push(i);
-        this.unbuilt.push(i);
-        this.state.view.push([0, i]);
-        this.state.compactionView.push([0, i]);
-        // A message that fits is its own node, word for word, with no call.
-        const line = `${kind}: ${part}`;
-        if (bytes(line) <= LINE_BYTES) this.built([0, i], line);
-        this.fit();
+    try {
+      const tx = this.db.transaction(() => {
+        if (this.dbMessageCount() !== this.count) this.loadFromDb();
+        for (const part of parts) {
+          const i = this.count;
+          this.sql.addMessage.run(this.sage, i, kind, part, date);
+          this.count += 1;
+          ids.push(i);
+          this.unbuilt.push(i);
+          this.state.view.push([0, i]);
+          this.state.compactionView.push([0, i]);
+          // A message that fits is its own node, word for word, with no call.
+          const line = `${kind}: ${part}`;
+          if (bytes(line) <= LINE_BYTES) this.built([0, i], line);
+          this.fit();
+        }
+        this.sql.saveView.run(this.sage, JSON.stringify(this.state));
+      });
+      if (typeof tx.immediate === "function") tx.immediate();
+      else tx();
+    } catch (error) {
+      try {
+        this.loadFromDb();
+      } catch {
+        // Preserve the original write error if resync also fails.
       }
-      this.sql.saveView.run(this.sage, JSON.stringify(this.state));
-    })();
+      throw error;
+    }
     if (ids.length > 0) {
       // A failed call is tried again at the next message, unless calls keep
       // failing: then only the backoff timer tries again.
@@ -444,14 +481,20 @@ export class Chat {
   private built(ref: Ref, text: string): void {
     const [l, i] = ref;
     this.sql.addNode.run(this.sage, l, i, text);
-    if (l === 0) this.unbuilt.splice(this.unbuilt.indexOf(i), 1);
+    if (l === 0) {
+      const at = this.unbuilt.indexOf(i);
+      if (at >= 0) this.unbuilt.splice(at, 1);
+    }
     const sibling = this.node([l, i ^ 1]);
     if (sibling === null) return;
     const parent: Ref = [l + 1, Math.floor(i / 2)];
+    if (this.node(parent) !== null) return;
     // Two short lines are joined by a newline, with no call.
     const joined = i % 2 === 0 ? `${text}\n${sibling}` : `${sibling}\n${text}`;
     if (bytes(joined) <= LINE_BYTES) this.built(parent, joined);
-    else this.merges.push(parent);
+    else if (!this.merges.some(([ml, mi]) => ml === parent[0] && mi === parent[1])) {
+      this.merges.push(parent);
+    }
   }
 
   private isSettled(): boolean {
