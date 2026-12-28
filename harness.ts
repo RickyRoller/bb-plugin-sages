@@ -21,7 +21,50 @@ type Call = {
   stdin: string;
   /** Where the CLI writes its answer, when not to stdout. */
   outputFile?: string;
+  /** Extracts the answer when the CLI wraps stdout in a protocol (e.g. NDJSON). */
+  parseStdout?: (stdout: string) => string;
 };
+
+type AntigravityResult = {
+  status?: unknown;
+  response?: unknown;
+  error?: unknown;
+};
+
+/** Pulls the final response text from `agy --output-format stream-json` NDJSON. */
+function parseAntigravityStream(stdout: string): string {
+  let result: AntigravityResult | null = null;
+  for (const line of stdout.split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (
+      parsed !== null &&
+      typeof parsed === "object" &&
+      (parsed as { event?: unknown }).event === "result" &&
+      typeof (parsed as { result?: unknown }).result === "object" &&
+      (parsed as { result?: unknown }).result !== null
+    ) {
+      result = (parsed as { result: AntigravityResult }).result;
+    }
+  }
+  if (result === null) {
+    throw new Error("agy exited without a result event");
+  }
+  if (result.status !== "SUCCESS") {
+    const detail =
+      typeof result.error === "string" && result.error.trim() !== ""
+        ? result.error.trim()
+        : `agy failed with status ${String(result.status ?? "unknown")}`;
+    throw new Error(detail);
+  }
+  return typeof result.response === "string" ? result.response : "";
+}
 
 /** The CLI call for a provider, or null when it has no direct call. */
 export function directCall(
@@ -81,6 +124,27 @@ export function directCall(
           "--no-session",
         ],
         stdin: prompt,
+      };
+    case "antigravity":
+    case "acp-antigravity":
+      return {
+        command: "agy",
+        args: [
+          ...["--model", model],
+          ...(["low", "medium", "high", "xhigh", "max"].includes(level)
+            ? ["--effort", level]
+            : []),
+          "--disable-slash-commands",
+          ...["--settings", JSON.stringify({ toolPermission: "strict" })],
+          ...["--input-format", "stream-json"],
+          ...["--output-format", "stream-json"],
+        ],
+        // agy print mode has no system prompt flag; stream-json avoids ARG_MAX.
+        stdin: `${JSON.stringify({
+          event: "user",
+          message: { content: `${system}\n\n${prompt}` },
+        })}\n`,
+        parseStdout: parseAntigravityStream,
       };
     default:
       return null;
@@ -155,7 +219,8 @@ export async function runDirect(
       child.stdin.on("error", () => {});
       child.stdin.end(call.stdin);
     });
-    return call.outputFile ? await readFile(call.outputFile, "utf8") : stdout;
+    const raw = call.outputFile ? await readFile(call.outputFile, "utf8") : stdout;
+    return call.parseStdout ? call.parseStdout(raw) : raw;
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
