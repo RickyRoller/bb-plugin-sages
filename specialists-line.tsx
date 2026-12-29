@@ -4,26 +4,16 @@
 // the count opens a card listing each run under the chat it is attached to.
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import * as HoverCard from "@radix-ui/react-hover-card";
-import { useBbNavigate, useRpc, useSdk } from "@get-bb/plugin-sdk/app";
-import type {
-  AppearanceColors,
-  ListedSage as Sage,
-  rpcContract,
-  SpecialistRun,
-} from "./server";
+import { useBbNavigate, useSdk } from "@get-bb/plugin-sdk/app";
+import type { ListedSage as Sage, SpecialistRun } from "./server";
 import { Icon } from "@/components/ui/icon";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import { toSage } from "./navigation";
+import { sageColor, type PaletteColors } from "./palette";
+import { usePalette, usePaletteStyle } from "./palette-context";
 
 /** How long a finished specialist stays on the line. */
 const LINGER_MS = 30_000;
-
-const EMPTY_COLORS: AppearanceColors = {
-  projectColor: "",
-  branchColor: "",
-  threadColor: "",
-  childThreadColor: "",
-};
 
 function duration(ms: number): string {
   const seconds = Math.max(0, Math.round(ms / 1000));
@@ -71,16 +61,25 @@ function RunMark({ status }: { status: SpecialistRun["status"] }) {
     return (
       <span
         aria-label="running"
-        className="size-1.5 shrink-0 animate-pulse rounded-full bg-amber-500"
+        className="size-1.5 shrink-0 animate-pulse rounded-full"
+        style={{ backgroundColor: sageColor.solid("warning") }}
       />
     );
   }
   return status === "done" ? (
-    <span aria-label="done" className="shrink-0 text-[11px] text-emerald-500">
+    <span
+      aria-label="done"
+      className="shrink-0 text-[11px]"
+      style={{ color: sageColor.text("success") }}
+    >
       ✓
     </span>
   ) : (
-    <span aria-label="failed" className="shrink-0 text-[11px] text-destructive">
+    <span
+      aria-label="failed"
+      className="shrink-0 text-[11px]"
+      style={{ color: sageColor.text("danger") }}
+    >
       ✕
     </span>
   );
@@ -96,21 +95,17 @@ function ChatRuns({
   chat,
   runs,
   now,
-  colors,
+  palette,
   liveTitles,
 }: {
   chat: ReactNode;
   runs: SpecialistRun[];
   now: number;
-  colors: AppearanceColors;
+  palette: PaletteColors;
   liveTitles: Record<string, string | null>;
 }) {
   const navigate = useBbNavigate();
-  const specialistStyle = colors.branchColor
-    ? { color: colors.branchColor }
-    : undefined;
-  const titleColor = colors.childThreadColor || colors.threadColor;
-  const titleStyle = titleColor ? { color: titleColor } : undefined;
+  const specialistStyle = { color: palette.secondary };
   return (
     <section className="flex flex-col gap-1 border-t border-border/50 pt-2 first:border-t-0 first:pt-0">
       {chat}
@@ -139,10 +134,13 @@ function ChatRuns({
                   </span>
                   <span
                     className={`shrink-0 font-mono text-[11px] tabular-nums ${
-                      run.status === "failed"
-                        ? "text-destructive"
-                        : "text-muted-foreground/80"
+                      run.status === "failed" ? "" : "text-muted-foreground/80"
                     }`}
+                    style={
+                      run.status === "failed"
+                        ? { color: sageColor.text("danger") }
+                        : undefined
+                    }
                   >
                     {runDuration(run, now)}
                   </span>
@@ -151,7 +149,6 @@ function ChatRuns({
                   <span
                     data-specialist-title=""
                     className="line-clamp-2 w-full pl-3 text-[12.5px] font-medium leading-snug text-foreground"
-                    style={titleStyle}
                   >
                     {taskTitle}
                   </span>
@@ -178,21 +175,20 @@ function ChatRuns({
 export function SpecialistsLine({
   sage,
   acolytes,
-  colors: colorsOverride,
+  palette: paletteOverride,
 }: {
   sage: Sage;
   /** A lead's open acolytes; none for an acolyte. */
   acolytes: Sage[];
-  /** Optional color overrides (primarily for tests). */
-  colors?: Partial<AppearanceColors>;
+  /** Optional palette overrides (primarily for tests). */
+  palette?: Partial<PaletteColors>;
 }) {
   const navigate = useBbNavigate();
-  const rpc = useRpc<typeof rpcContract>();
   const sdk = useSdk();
   const portalScopeProps = usePortalScopeProps();
+  const contextPalette = usePalette();
+  const paletteStyle = usePaletteStyle();
   const [now, setNow] = useState(Date.now);
-  const [loadedColors, setLoadedColors] =
-    useState<AppearanceColors>(EMPTY_COLORS);
   const [liveTitles, setLiveTitles] = useState<Record<string, string | null>>(
     {},
   );
@@ -206,13 +202,6 @@ export function SpecialistsLine({
   const allRuns = [...own, ...nested.flatMap((each) => each.runs)];
   const total = allRuns.length;
   const runIdsKey = allRuns.map((run) => run.threadId).join(",");
-
-  const refreshAppearance = useCallback(() => {
-    if (colorsOverride) return;
-    void Promise.resolve()
-      .then(() => rpc.call("sages_appearance", null))
-      .then(setLoadedColors, () => {});
-  }, [rpc, colorsOverride]);
 
   const refreshTitles = useCallback(() => {
     if (!runIdsKey || !sdk?.threads?.get) return;
@@ -234,11 +223,6 @@ export function SpecialistsLine({
     });
   }, [runIdsKey, sdk]);
 
-  useEffect(() => {
-    if (total === 0) return;
-    refreshAppearance();
-  }, [total, refreshAppearance]);
-
   // Ticks only while something shows: elapsed times and the linger window.
   useEffect(() => {
     if (total === 0) return;
@@ -247,10 +231,8 @@ export function SpecialistsLine({
   }, [total]);
 
   if (total === 0) return null;
-  const colors: AppearanceColors = { ...loadedColors, ...colorsOverride };
-  const sectionStyle = colors.projectColor
-    ? { color: colors.projectColor }
-    : undefined;
+  const palette: PaletteColors = { ...contextPalette, ...paletteOverride };
+  const sectionStyle = { color: palette.primary };
   const working = allRuns.some((run) => run.status === "running");
 
   return (
@@ -258,10 +240,7 @@ export function SpecialistsLine({
       openDelay={150}
       closeDelay={150}
       onOpenChange={(open) => {
-        if (open) {
-          refreshAppearance();
-          refreshTitles();
-        }
+        if (open) refreshTitles();
       }}
     >
       <HoverCard.Trigger asChild>
@@ -286,12 +265,13 @@ export function SpecialistsLine({
           sideOffset={6}
           collisionPadding={8}
           className={CONTENT_CLASS}
+          style={paletteStyle}
         >
           {own.length === 0 ? null : (
             <ChatRuns
               runs={own}
               now={now}
-              colors={colors}
+              palette={palette}
               liveTitles={liveTitles}
               chat={
                 <div className={CHAT_CLASS} style={sectionStyle}>
@@ -306,7 +286,7 @@ export function SpecialistsLine({
               key={acolyte.id}
               runs={runs}
               now={now}
-              colors={colors}
+              palette={palette}
               liveTitles={liveTitles}
               chat={
                 <button

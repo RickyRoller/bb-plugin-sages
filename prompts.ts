@@ -73,6 +73,9 @@ sage_handoff for them, never specialist_handoff, or the report is lost. Tell the
 user which thread is working, as @thread:<id>. For follow-up work for a
 specialist you already handed off to, pass its thread id as thread, so it keeps
 its context (devices, simulators, files, findings) instead of starting over.
+When following up on an active specialist, choose mode: "steer" to redirect or
+expand the in-flight turn immediately (falls back to queueing if steering is
+unsupported), or mode: "queue" (default) to wait until the current turn finishes.
 For work in another project than your workspace's, pass that project's name as
 project: the specialist runs in its base checkout and does not see your
 uncommitted changes.`;

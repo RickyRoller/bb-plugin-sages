@@ -8,13 +8,18 @@ import type { ListedSage as Sage } from "./server";
 import { Icon } from "@/components/ui/icon";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import { toSage } from "./navigation";
+import { sageColor, type PaletteRole } from "./palette";
+import { usePaletteStyle } from "./palette-context";
 
 type SwitcherStatus = "working" | "unread" | "error" | null;
 
-const STATUS_DOT_CLASSES: Record<Exclude<SwitcherStatus, null>, string> = {
-  working: "animate-pulse bg-amber-500",
-  unread: "bg-emerald-500",
-  error: "bg-destructive",
+const STATUS_DOT_ROLES: Record<
+  Exclude<SwitcherStatus, null>,
+  { role: PaletteRole; pulse?: boolean }
+> = {
+  working: { role: "warning", pulse: true },
+  unread: { role: "success" },
+  error: { role: "danger" },
 };
 
 const STATUS_LABELS: Record<Exclude<SwitcherStatus, null>, string> = {
@@ -60,7 +65,10 @@ function SwitcherRow({
       {status === null ? null : (
         <span
           aria-label={STATUS_LABELS[status]}
-          className={`size-1.5 shrink-0 rounded-full ${STATUS_DOT_CLASSES[status]}`}
+          className={`size-1.5 shrink-0 rounded-full ${STATUS_DOT_ROLES[status].pulse ? "animate-pulse" : ""}`}
+          style={{
+            backgroundColor: sageColor.solid(STATUS_DOT_ROLES[status].role),
+          }}
         />
       )}
     </button>
@@ -85,6 +93,7 @@ export function SageHeaderTitle({
 }) {
   const navigate = useBbNavigate();
   const portalScopeProps = usePortalScopeProps();
+  const paletteStyle = usePaletteStyle();
   const [open, setOpen] = useState(false);
 
   useEffect(() => {
@@ -127,6 +136,7 @@ export function SageHeaderTitle({
           sideOffset={6}
           collisionPadding={8}
           className={CONTENT_CLASS}
+          style={paletteStyle}
         >
           <SwitcherRow
             item={lead}

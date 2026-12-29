@@ -27,6 +27,7 @@ import {
 } from "./envoy-contract";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
+import { pillToneStyle, type PaletteRole } from "./palette";
 import {
   Dialog,
   DialogContent,
@@ -543,7 +544,14 @@ export function EnvoyChatBar({ envoyId }: { envoyId: string }) {
   return (
     <div className="flex shrink-0 flex-col gap-1.5 border-b border-border px-4 py-2">
       <div className="flex flex-wrap items-center gap-2 text-xs">
-        <span className={`rounded-full px-2 py-0.5 font-medium capitalize ${LIFECYCLE_STYLE[envoy.lifecycle]}`}>
+        <span
+          className={`rounded-full px-2 py-0.5 font-medium capitalize ${LIFECYCLE_ROLE[envoy.lifecycle] ? "" : "bg-muted text-muted-foreground"}`}
+          style={
+            LIFECYCLE_ROLE[envoy.lifecycle]
+              ? pillToneStyle(LIFECYCLE_ROLE[envoy.lifecycle]!)
+              : undefined
+          }
+        >
           {envoy.lifecycle}
         </span>
         {envoy.issue ? <UrlLink href={envoy.issue.url}>{envoy.issue.key}</UrlLink> : null}
@@ -561,12 +569,12 @@ export function EnvoyChatBar({ envoyId }: { envoyId: string }) {
     </div>
   );
 }
-const LIFECYCLE_STYLE: Record<Envoy["lifecycle"], string> = {
-  creating: "bg-muted text-muted-foreground",
-  active: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400",
-  parked: "bg-amber-500/15 text-amber-700 dark:text-amber-400",
-  completed: "bg-sky-500/15 text-sky-700 dark:text-sky-400",
-  cancelled: "bg-destructive/15 text-destructive",
+const LIFECYCLE_ROLE: Record<Envoy["lifecycle"], PaletteRole | null> = {
+  creating: null,
+  active: "success",
+  parked: "warning",
+  completed: "info",
+  cancelled: "danger",
 };
 /** What each lifecycle action does, shown on hover instead of a paragraph. */
 const ACTIONS = {
@@ -733,7 +741,12 @@ function EnvoyDetails({
           <DialogDescription asChild>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
               <span
-                className={`rounded-full px-2 py-0.5 font-medium capitalize ${LIFECYCLE_STYLE[envoy.lifecycle]}`}
+                className={`rounded-full px-2 py-0.5 font-medium capitalize ${LIFECYCLE_ROLE[envoy.lifecycle] ? "" : "bg-muted text-muted-foreground"}`}
+                style={
+                  LIFECYCLE_ROLE[envoy.lifecycle]
+                    ? pillToneStyle(LIFECYCLE_ROLE[envoy.lifecycle]!)
+                    : undefined
+                }
               >
                 {envoy.lifecycle}
               </span>

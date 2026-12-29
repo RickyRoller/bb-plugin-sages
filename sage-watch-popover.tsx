@@ -8,6 +8,8 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import type { ListedSage, rpcContract } from "./server";
+import { pillToneStyle, sageColor } from "./palette";
+import { usePaletteStyle } from "./palette-context";
 
 const CONTENT_CLASS =
   "z-50 flex w-80 max-w-[calc(100vw-1rem)] flex-col gap-3 rounded-md border border-border bg-popover p-3.5 text-sm text-popover-foreground shadow-md outline-none data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95";
@@ -23,6 +25,7 @@ export function SageWatchPopover({
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const portalScopeProps = usePortalScopeProps();
+  const paletteStyle = usePaletteStyle();
   const watch = sage.watch?.active ? sage.watch : null;
 
   const [notes, setNotes] = useState(watch?.notes ?? "");
@@ -70,11 +73,15 @@ export function SageWatchPopover({
           >
             <span
               aria-hidden="true"
-              className="size-1.5 rounded-full bg-emerald-500"
+              className="size-1.5 rounded-full"
+              style={{ backgroundColor: sageColor.solid("success") }}
             />
             <span>Watching</span>
             {watch.flagsCount > 0 ? (
-              <span className="rounded bg-amber-500/15 px-1 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+              <span
+                className="rounded px-1 text-[10px] font-medium"
+                style={pillToneStyle("warning")}
+              >
                 {watch.flagsCount}
               </span>
             ) : null}
@@ -92,6 +99,7 @@ export function SageWatchPopover({
           sideOffset={6}
           collisionPadding={8}
           className={CONTENT_CLASS}
+          style={paletteStyle}
         >
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
@@ -109,8 +117,14 @@ export function SageWatchPopover({
 
           {watch ? (
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
-              <span className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400">
-                <span className="size-1.5 rounded-full bg-emerald-500" />
+              <span
+                className="inline-flex items-center gap-1 font-medium"
+                style={{ color: sageColor.text("success") }}
+              >
+                <span
+                  className="size-1.5 rounded-full"
+                  style={{ backgroundColor: sageColor.solid("success") }}
+                />
                 Active ({watch.persistent ? "persistent" : "auto-disarm"})
               </span>
               {watch.armedBy === "sage" ? <span>· armed by agent</span> : null}

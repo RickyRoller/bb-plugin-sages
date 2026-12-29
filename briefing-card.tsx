@@ -19,73 +19,75 @@ import {
   type BriefingStatus,
   type TranscriptMessage,
 } from "./briefing-contract";
+import { badgeToneStyle, sageColor, type PaletteRole } from "./palette";
+
 interface StatusStyle {
   label: string;
-  badgeClass: string;
-  dotClass: string;
+  role: PaletteRole;
+  strength?: "normal" | "strong";
+  pulse?: boolean;
 }
 
 const BRIEFING_STATUS: Record<BriefingStatus, StatusStyle> = {
   working: {
     label: "Working",
-    badgeClass: "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400",
-    dotClass: "bg-amber-500 animate-pulse",
+    role: "warning",
+    pulse: true,
   },
   needs_input: {
     label: "Needs input",
-    badgeClass: "border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300",
-    dotClass: "bg-amber-500",
+    role: "warning",
+    strength: "strong",
   },
   ready: {
     label: "Ready",
-    badgeClass: "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
-    dotClass: "bg-emerald-500",
+    role: "success",
   },
   blocked: {
     label: "Blocked",
-    badgeClass: "border-destructive/40 bg-destructive/10 text-destructive",
-    dotClass: "bg-destructive",
+    role: "danger",
+    strength: "strong",
   },
 };
 
 const ITEM_STATUS: Record<
   BriefingItemStatus,
-  { label: string; dotClass: string; badgeClass?: string }
+  { label: string; role?: PaletteRole; pulse?: boolean; showText?: boolean }
 > = {
-  pending: { label: "pending", dotClass: "bg-muted-foreground/40" },
-  working: { label: "working", dotClass: "bg-amber-500 animate-pulse" },
-  done: { label: "done", dotClass: "bg-emerald-500" },
+  pending: { label: "pending" },
+  working: { label: "working", role: "warning", pulse: true },
+  done: { label: "done", role: "success" },
   blocked: {
     label: "blocked",
-    dotClass: "bg-amber-500",
-    badgeClass: "text-amber-600 dark:text-amber-400",
+    role: "warning",
+    showText: true,
   },
   failed: {
     label: "failed",
-    dotClass: "bg-destructive",
-    badgeClass: "text-destructive",
+    role: "danger",
+    showText: true,
   },
 };
 
 const CHECK_STATUS: Record<
   BriefingCheckStatus,
-  { symbol: string; pillClass: string }
+  { symbol: string; role?: PaletteRole; strength?: "normal" | "strong" }
 > = {
   pass: {
     symbol: "✓",
-    pillClass: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+    role: "success",
   },
   fail: {
     symbol: "✕",
-    pillClass: "border-destructive/40 bg-destructive/10 text-destructive",
+    role: "danger",
+    strength: "strong",
   },
   running: {
     symbol: "◔",
-    pillClass: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+    role: "warning",
   },
   skipped: {
     symbol: "○",
-    pillClass: "border-border bg-muted/50 text-muted-foreground",
   },
 };
 
@@ -220,7 +222,7 @@ const PILL_BASE =
 
 const NEEDS_YOU_HEADING = [
   "mb-2 flex items-center gap-1.5 text-[10px] font-semibold",
-  "uppercase tracking-wider text-amber-600 dark:text-amber-400",
+  "uppercase tracking-wider",
 ].join(" ");
 
 const TOGGLE_CLASS =
@@ -520,7 +522,12 @@ function ChecksStrip({ checks }: { checks: readonly BriefingCheck[] }) {
             <span
               key={`${check.name}-${index}`}
               title={check.detail}
-              className={`${PILL_BASE} ${style.pillClass}`}
+              className={`${PILL_BASE} ${style.role ? "" : "border-border bg-muted/50 text-muted-foreground"}`}
+              style={
+                style.role
+                  ? badgeToneStyle(style.role, style.strength)
+                  : undefined
+              }
             >
               <span aria-hidden="true">{style.symbol}</span>
               <span>{check.name}</span>
@@ -633,16 +640,22 @@ function WorkstreamRow({
       <span
         aria-label={itemStyle.label}
         title={itemStyle.label}
-        className={`mt-1.5 size-2 shrink-0 rounded-full ${itemStyle.dotClass}`}
+        className={`mt-1.5 size-2 shrink-0 rounded-full ${itemStyle.pulse ? "animate-pulse" : ""} ${itemStyle.role ? "" : "bg-muted-foreground/40"}`}
+        style={
+          itemStyle.role
+            ? { backgroundColor: sageColor.solid(itemStyle.role) }
+            : undefined
+        }
       />
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 leading-snug">
           <span className="min-w-0 break-words text-[13px] font-semibold text-foreground">
             {item.name}
           </span>
-          {itemStyle.badgeClass !== undefined ? (
+          {itemStyle.showText && itemStyle.role ? (
             <span
-              className={`shrink-0 text-[10.5px] font-semibold uppercase tracking-wide ${itemStyle.badgeClass}`}
+              className="shrink-0 text-[10.5px] font-semibold uppercase tracking-wide"
+              style={{ color: sageColor.text(itemStyle.role) }}
             >
               {itemStyle.label}
             </span>
@@ -710,10 +723,14 @@ export function BriefingCard({
               </span>
             ) : null}
           </div>
-          <span className={`shrink-0 gap-1.5 ${PILL_BASE} ${statusStyle.badgeClass}`}>
+          <span
+            className={`shrink-0 gap-1.5 ${PILL_BASE}`}
+            style={badgeToneStyle(statusStyle.role, statusStyle.strength)}
+          >
             <span
               aria-hidden="true"
-              className={`size-1.5 rounded-full ${statusStyle.dotClass}`}
+              className={`size-1.5 rounded-full ${statusStyle.pulse ? "animate-pulse" : ""}`}
+              style={{ backgroundColor: sageColor.solid(statusStyle.role) }}
             />
             {statusStyle.label}
           </span>
@@ -736,8 +753,11 @@ export function BriefingCard({
               className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted"
             >
               <div
-                className="h-full rounded-full bg-emerald-500 transition-[width]"
-                style={{ width: `${progress.percent}%` }}
+                className="h-full rounded-full transition-[width]"
+                style={{
+                  width: `${progress.percent}%`,
+                  backgroundColor: sageColor.solid("success"),
+                }}
               />
             </div>
             <span className="shrink-0 text-[11px] font-medium tabular-nums text-muted-foreground">
@@ -752,9 +772,16 @@ export function BriefingCard({
         <div
           role="region"
           aria-label="Needs your input"
-          className="border-t border-border/60 border-l-2 border-l-amber-500/70 bg-amber-500/[0.04] px-4 py-3"
+          className="border-t border-border/60 border-l-2 px-4 py-3"
+          style={{
+            borderLeftColor: sageColor.softBorder("warning", 70),
+            backgroundColor: sageColor.softBg("warning", 5),
+          }}
         >
-          <div className={NEEDS_YOU_HEADING}>
+          <div
+            className={NEEDS_YOU_HEADING}
+            style={{ color: sageColor.text("warning") }}
+          >
             <Icon name="AlertCircle" className="size-3.5 shrink-0" />
             Needs you
           </div>

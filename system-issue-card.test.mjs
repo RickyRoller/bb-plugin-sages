@@ -58,22 +58,31 @@ test("legacy and unusual source lines preserve evidence", () => {
   });
 });
 
-test("issue types have distinct accessible marks and theme-relative colors", () => {
+test("issue types have distinct accessible marks and palette-backed colors", () => {
   const main = document.querySelector("main");
   const root = createRoot(main);
   const marks = new Set();
   let fallback;
-  for (const [kind, color] of Object.entries({
-    inefficiency: "dc8700", friction: "f43f5e", architecture: "9654ff",
-    pipeline: "009c91", tooling: "2684ff", other: "75869e",
-    future: "75869e", constructor: "75869e",
+  for (const [kind, role] of Object.entries({
+    inefficiency: "warning",
+    friction: "danger",
+    architecture: "secondary",
+    pipeline: "primary",
+    tooling: "info",
+    other: null,
+    future: null,
+    constructor: null,
   })) {
     const issue = parseSystemIssueWorkLine(`[system-issue ${kind}] Slow (thread t)\nlog`);
     act(() => root.render(h(SystemIssueCard, { issue, Markdown: () => null, openThread() {} })));
     const svg = main.querySelector("svg");
     assert.equal(svg.getAttribute("aria-hidden"), "true");
     assert.equal(svg.getAttribute("stroke"), "currentColor");
-    assert.ok(svg.parentElement.className.includes(`var(--foreground)_60%,#${color}`));
+    if (role) {
+      assert.ok(svg.parentElement.style.color.includes(`--sage-${role}`));
+    } else {
+      assert.equal(svg.parentElement.style.color, "");
+    }
     assert.equal(svg.parentElement.textContent.toLowerCase(), kind);
     if (kind === "other") fallback = svg.innerHTML;
     if (fallback) assert.equal(svg.innerHTML, fallback);
@@ -82,7 +91,7 @@ test("issue types have distinct accessible marks and theme-relative colors", () 
   assert.equal(marks.size, 6);
   const [details, thread] = main.querySelectorAll("button");
   assert.match(details.className, /text-muted-foreground/);
-  assert.match(thread.className, /#2684ff/);
+  assert.ok(thread.style.color.includes("--sage-info"));
   for (const button of [details, thread]) assert.match(button.className, /min-h-11/);
   act(() => root.unmount());
 });

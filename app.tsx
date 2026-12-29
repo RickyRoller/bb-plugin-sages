@@ -68,6 +68,8 @@ import { SageWatchPopover } from "./sage-watch-popover";
 import { SystemIssueCard } from "./system-issue-card";
 import { parseSystemIssueWorkLine } from "./system-issue";
 import { SpecialistsLine } from "./specialists-line";
+import { sageColor } from "./palette";
+import { SagePaletteProvider, usePaletteStyle } from "./palette-context";
 
 /** The sage list, kept current by the server's "sages-changed" signal. */
 function useSages() {
@@ -595,19 +597,23 @@ const markerBody = (text: string) => {
 
 /** An acolyte's state, as a dot and a word. */
 function AcolyteStatus({ acolyte }: { acolyte: Sage | undefined }) {
-  const [label, dot] =
+  const [label, dotClass, dotColor] =
     acolyte === undefined
-      ? ["Deleted", "bg-muted-foreground/40"]
+      ? ["Deleted", "bg-muted-foreground/40", undefined]
       : acolyte.closing
-        ? ["Closing…", "animate-pulse bg-amber-500"]
+        ? ["Closing…", "animate-pulse", sageColor.solid("warning")]
         : acolyte.archivedAt !== null
-          ? ["Closed", "bg-muted-foreground/40"]
+          ? ["Closed", "bg-muted-foreground/40", undefined]
           : acolyte.running
-            ? ["Working…", "animate-pulse bg-amber-500"]
-            : ["Active", "bg-emerald-500"];
+            ? ["Working…", "animate-pulse", sageColor.solid("warning")]
+            : ["Active", "", sageColor.solid("success")];
   return (
     <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
-      <span aria-hidden="true" className={`size-1.5 rounded-full ${dot}`} />
+      <span
+        aria-hidden="true"
+        className={`size-1.5 rounded-full ${dotClass}`}
+        style={dotColor ? { backgroundColor: dotColor } : undefined}
+      />
       {label}
     </span>
   );
@@ -842,7 +848,18 @@ function OpenAcolytes({ acolytes }: { acolytes: Sage[] }) {
         >
           <span
             aria-hidden="true"
-            className={`size-1.5 shrink-0 rounded-full ${acolyte.running || acolyte.closing ? "animate-pulse bg-amber-500" : acolyte.unread ? (acolyte.error === null ? "bg-emerald-500" : "bg-destructive") : "bg-muted-foreground/40"}`}
+            className={`size-1.5 shrink-0 rounded-full ${acolyte.running || acolyte.closing ? "animate-pulse" : !acolyte.unread ? "bg-muted-foreground/40" : ""}`}
+            style={
+              acolyte.running || acolyte.closing
+                ? { backgroundColor: sageColor.solid("warning") }
+                : acolyte.unread
+                  ? {
+                      backgroundColor: sageColor.solid(
+                        acolyte.error === null ? "success" : "danger",
+                      ),
+                    }
+                  : undefined
+            }
           />
           <span className="truncate">{acolyte.name}</span>
         </button>
@@ -1663,7 +1680,8 @@ function SageChat({ sageId }: { sageId: string }) {
           >
             <span
               aria-hidden="true"
-              className="size-1.5 animate-pulse rounded-full bg-amber-500"
+              className="size-1.5 animate-pulse rounded-full"
+              style={{ backgroundColor: sageColor.solid("warning") }}
             />
             Stop
           </Button>
@@ -1919,17 +1937,34 @@ export function useAsking(threadId: string | null): boolean {
   return asking;
 }
 
-function SagesPage({ subPath }: PluginNavPanelProps) {
+function SagesPageBody({ subPath }: PluginNavPanelProps) {
   const sageId = subPath.split("/")[0] ?? "";
   const navigate = useBbNavigate();
-  if (sageId !== "" && sageId !== "envoys") return <SageChat key={sageId} sageId={sageId} />;
-  return <div className="flex h-full min-h-0 flex-col">
-    <div className="flex gap-2 border-b border-border px-4 py-2" role="tablist" aria-label="Workstreams">
-      <Button role="tab" aria-selected={sageId === ""} variant={sageId === "" ? "secondary" : "ghost"} onClick={() => navigate.toPluginPanel(PANEL_PATH)}>Sages</Button>
-      <Button role="tab" aria-selected={sageId === "envoys"} variant={sageId === "envoys" ? "secondary" : "ghost"} onClick={() => navigate.toPluginPanel(PANEL_PATH, { subPath: "envoys" })}>Envoys</Button>
+  const paletteStyle = usePaletteStyle();
+  if (sageId !== "" && sageId !== "envoys") {
+    return (
+      <div className="flex h-full min-h-0 flex-col" style={paletteStyle}>
+        <SageChat key={sageId} sageId={sageId} />
+      </div>
+    );
+  }
+  return (
+    <div className="flex h-full min-h-0 flex-col" style={paletteStyle}>
+      <div className="flex gap-2 border-b border-border px-4 py-2" role="tablist" aria-label="Workstreams">
+        <Button role="tab" aria-selected={sageId === ""} variant={sageId === "" ? "secondary" : "ghost"} onClick={() => navigate.toPluginPanel(PANEL_PATH)}>Sages</Button>
+        <Button role="tab" aria-selected={sageId === "envoys"} variant={sageId === "envoys" ? "secondary" : "ghost"} onClick={() => navigate.toPluginPanel(PANEL_PATH, { subPath: "envoys" })}>Envoys</Button>
+      </div>
+      {sageId === "envoys" ? <EnvoyList /> : <SageList />}
     </div>
-    {sageId === "envoys" ? <EnvoyList /> : <SageList />}
-  </div>;
+  );
+}
+
+function SagesPage(props: PluginNavPanelProps) {
+  return (
+    <SagePaletteProvider>
+      <SagesPageBody {...props} />
+    </SagePaletteProvider>
+  );
 }
 
 export default definePluginApp((app) => {

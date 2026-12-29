@@ -112,20 +112,15 @@ test("formatRunTaskTitle strips redundant leading specialist prefix", () => {
   assert.equal(formatRunTaskTitle("engineer", "   "), null);
 });
 
-test("header shows only the count; the card lists runs with titles, omits 'running' text, applies colors, and navigates", async () => {
-  const slot = await render(
-    { sage: lead, acolytes: [acolyte] },
-    {
-      rpc: {
-        sages_appearance: () => ({
-          projectColor: "#349383",
-          branchColor: "#7783df",
-          threadColor: "",
-          childThreadColor: "#e2e8f0",
-        }),
-      },
+test("header shows only the count; the card lists runs with titles, omits 'running' text, applies palette colors, and navigates", async () => {
+  const slot = await render({
+    sage: lead,
+    acolytes: [acolyte],
+    palette: {
+      primary: "#349383",
+      secondary: "#7783df",
     },
-  );
+  });
   try {
     const trigger = slot.container.querySelector("button");
     assert.equal(trigger.textContent.trim(), "2 specialists");
@@ -152,13 +147,13 @@ test("header shows only the count; the card lists runs with titles, omits 'runni
     assert.ok(card().querySelector('[aria-label="running"]'));
     assert.ok(card().querySelector('[aria-label="done"]'));
 
-    // Configured appearance colors are applied to section header, specialist name, and title.
+    // Palette colors are applied to section header and specialist name.
     await waitFor(() => {
       const firstHeader = card().querySelector("section > div");
       assert.equal(firstHeader.style.color, "rgb(52, 147, 131)");
     });
-    const titleEl = card().querySelector("[data-specialist-title]");
-    assert.equal(titleEl.style.color, "rgb(226, 232, 240)");
+    const specialistName = card().querySelector("section li button span span span:last-child");
+    assert.equal(specialistName.style.color, "rgb(119, 131, 223)");
 
     // Each run sits under its own chat's header.
     const sections = Array.from(card().querySelectorAll("section"));
@@ -234,14 +229,6 @@ test("opening the popover refreshes thread titles via sdk.threads.get", async ()
             title: "game-developer: Audit UE5 GAS ability cooldowns",
           }),
         },
-      },
-      rpc: {
-        sages_appearance: () => ({
-          projectColor: "#349383",
-          branchColor: "#7783df",
-          threadColor: "",
-          childThreadColor: "",
-        }),
       },
     },
   );

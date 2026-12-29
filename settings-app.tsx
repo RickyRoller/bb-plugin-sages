@@ -1,6 +1,6 @@
 // The Sages section of bb's plugin settings: choices made with bb's own
 // pickers, so they follow the providers, models and specialists set up in bb.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import {
   experimental_ProviderModelPicker as ProviderModelPicker,
   useRpc,
@@ -12,6 +12,19 @@ import type { ListedSage, Preferences, rpcContract } from "./server";
 import type { envoyRpcContract, Specialist } from "./envoy-contract";
 import type { badgeRpcContract } from "./sidebar-section";
 import { Button } from "@/components/ui/button";
+import {
+  DEFAULT_PALETTE_COLORS,
+  HEX_COLOR_RE,
+  PALETTE_PRESETS,
+  PALETTE_ROLES,
+  badgeToneStyle,
+  paletteCssVars,
+  resolvePalette,
+  sageColor,
+  type PaletteColors,
+  type PaletteId,
+  type PaletteRole,
+} from "./palette";
 
 const SELECT =
   "h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
@@ -31,6 +44,229 @@ async function defaultChoice(
     model: model.model,
     reasoningLevel: model.defaultReasoningEffort,
   } as PickerValue;
+}
+
+function PaletteSwatches({ colors }: { colors: PaletteColors }) {
+  return (
+    <span className="flex items-center gap-1" aria-hidden="true">
+      {PALETTE_ROLES.map(({ key }) => (
+        <span
+          key={key}
+          className="size-3 rounded-full ring-1 ring-black/10 dark:ring-white/15"
+          style={{ backgroundColor: colors[key] }}
+        />
+      ))}
+    </span>
+  );
+}
+
+function PalettePickerSection({
+  paletteId,
+  customPalette,
+  onSelectPreset,
+  onSaveCustom,
+}: {
+  paletteId: PaletteId;
+  customPalette: PaletteColors;
+  onSelectPreset: (id: PaletteId, seedCustom?: PaletteColors) => void;
+  onSaveCustom: (next: PaletteColors) => void;
+}) {
+  const [draft, setDraft] = useState<Record<PaletteRole, string>>(customPalette);
+
+  useEffect(() => {
+    setDraft(customPalette);
+  }, [customPalette]);
+
+  const activeColors = resolvePalette(
+    paletteId,
+    paletteId === "custom" ? draft : customPalette,
+  );
+  const previewStyle = paletteCssVars(activeColors) as CSSProperties;
+
+  const updateCustomRole = (role: PaletteRole, value: string) => {
+    const nextDraft = { ...draft, [role]: value };
+    setDraft(nextDraft);
+    if (
+      PALETTE_ROLES.every(({ key }) => HEX_COLOR_RE.test(nextDraft[key]))
+    ) {
+      onSaveCustom(nextDraft as PaletteColors);
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <div>
+        <p className="text-sm font-medium">Color palette</p>
+        <p className="text-xs text-muted-foreground">
+          Standardizes accents across briefings, system issue cards, status
+          indicators, watcher pills, and the specialists popover. Matches the
+          presets in Sidebar Thread Details.
+        </p>
+      </div>
+
+      <div
+        role="radiogroup"
+        aria-label="Color palette"
+        className="grid grid-cols-2 gap-2 sm:grid-cols-4"
+      >
+        {PALETTE_PRESETS.map((preset) => {
+          const selected = paletteId === preset.id;
+          return (
+            <button
+              key={preset.id}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              onClick={() => onSelectPreset(preset.id)}
+              className={`flex flex-col items-start gap-2 rounded-lg border px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
+                selected
+                  ? "border-foreground/50 bg-accent/60"
+                  : "border-border hover:border-foreground/30 hover:bg-accent/30"
+              }`}
+            >
+              <span className="text-xs font-medium text-foreground">
+                {preset.label}
+              </span>
+              <PaletteSwatches colors={preset.colors} />
+            </button>
+          );
+        })}
+        <button
+          type="button"
+          role="radio"
+          aria-checked={paletteId === "custom"}
+          onClick={() =>
+            onSelectPreset(
+              "custom",
+              paletteId === "custom" ? customPalette : activeColors,
+            )
+          }
+          className={`flex flex-col items-start gap-2 rounded-lg border px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
+            paletteId === "custom"
+              ? "border-foreground/50 bg-accent/60"
+              : "border-border hover:border-foreground/30 hover:bg-accent/30"
+          }`}
+        >
+          <span className="text-xs font-medium text-foreground">Custom</span>
+          <PaletteSwatches
+            colors={
+              paletteId === "custom"
+                ? activeColors
+                : customPalette
+            }
+          />
+        </button>
+      </div>
+
+      <div
+        className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-xs"
+        style={previewStyle}
+      >
+        <span
+          className="font-semibold"
+          style={{ color: activeColors.primary }}
+        >
+          Section
+        </span>
+        <span className="text-muted-foreground">·</span>
+        <span
+          className="font-semibold"
+          style={{ color: activeColors.secondary }}
+        >
+          specialist
+        </span>
+        <span
+          className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium"
+          style={badgeToneStyle("success")}
+        >
+          <span
+            className="size-1.5 rounded-full"
+            style={{ backgroundColor: sageColor.solid("success") }}
+          />
+          Ready
+        </span>
+        <span
+          className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium"
+          style={badgeToneStyle("warning")}
+        >
+          <span
+            className="size-1.5 rounded-full"
+            style={{ backgroundColor: sageColor.solid("warning") }}
+          />
+          Working
+        </span>
+        <span
+          className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium"
+          style={badgeToneStyle("danger", "strong")}
+        >
+          <span
+            className="size-1.5 rounded-full"
+            style={{ backgroundColor: sageColor.solid("danger") }}
+          />
+          Blocked
+        </span>
+        <span
+          className="ml-auto font-medium"
+          style={{ color: sageColor.text("info") }}
+        >
+          Open thread
+        </span>
+      </div>
+
+      {paletteId === "custom" ? (
+        <div className="space-y-3 rounded-lg border border-border p-3">
+          <div className="grid gap-2.5 sm:grid-cols-2">
+            {PALETTE_ROLES.map(({ key, label, hint }) => {
+              const value = draft[key];
+              const valid = HEX_COLOR_RE.test(value);
+              return (
+                <label
+                  key={key}
+                  className="flex items-center justify-between gap-2 text-xs"
+                >
+                  <span className="min-w-0">
+                    <span className="block font-medium text-foreground">
+                      {label}
+                    </span>
+                    <span className="block truncate text-[11px] text-muted-foreground">
+                      {hint}
+                    </span>
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1.5">
+                    <input
+                      aria-label={`${label} color picker`}
+                      type="color"
+                      value={valid ? value : DEFAULT_PALETTE_COLORS[key]}
+                      onChange={(e) => updateCustomRole(key, e.target.value)}
+                      className="h-7 w-9 cursor-pointer rounded border border-input bg-transparent p-0.5"
+                    />
+                    <input
+                      aria-label={`${label} hex`}
+                      aria-invalid={!valid}
+                      maxLength={7}
+                      value={value}
+                      onChange={(e) => updateCustomRole(key, e.target.value)}
+                      className="h-7 w-[5.5rem] rounded-md border border-input bg-background px-2 font-mono text-[11px] text-foreground outline-none focus:border-ring aria-[invalid=true]:border-destructive"
+                    />
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+          <div className="flex justify-end">
+            <Button
+              type="button"
+              variant="ghost"
+              className="h-7 text-xs"
+              onClick={() => onSaveCustom(DEFAULT_PALETTE_COLORS)}
+            >
+              Reset custom colors
+            </Button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 function SagesSettings() {
@@ -95,6 +331,20 @@ function SagesSettings() {
     });
   return (
     <div className="flex flex-col gap-5">
+      <PalettePickerSection
+        paletteId={preferences.colorPalette}
+        customPalette={preferences.customPalette}
+        onSelectPreset={(id, seedCustom) =>
+          void save(
+            seedCustom
+              ? { colorPalette: id, customPalette: seedCustom }
+              : { colorPalette: id },
+          )
+        }
+        onSaveCustom={(next) =>
+          void save({ colorPalette: "custom", customPalette: next })
+        }
+      />
       <div className="space-y-2">
         <p className="text-sm font-medium">Summary model</p>
         <p className="text-xs text-muted-foreground">

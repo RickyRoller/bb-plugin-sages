@@ -30,6 +30,96 @@ export const BRIEFING_MIGRATIONS = [
 const MAX_ROLLED_MESSAGES = 60;
 const MAX_LISTED_BRIEFINGS = 100;
 const CONTEXT_BRIEFINGS_LIMIT = 3;
+const MAX_CONTEXT_ITEMS = 12;
+const MAX_ITEM_SUMMARY_CHARS = 160;
+const MAX_OLDER_SUMMARY_CHARS = 240;
+
+function compactText(text: string, maxChars?: number): string {
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  if (maxChars === undefined || oneLine.length <= maxChars) return oneLine;
+  return `${oneLine.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function formatChecksLine(checks: BriefingData["checks"]): string | null {
+  if (checks.length === 0) return null;
+  const counts = new Map<string, number>();
+  const notable: string[] = [];
+  for (const check of checks) {
+    counts.set(check.status, (counts.get(check.status) ?? 0) + 1);
+    if (check.status === "fail" || check.status === "running") {
+      const detail = check.detail ? `: ${compactText(check.detail, 80)}` : "";
+      notable.push(`${check.name}${detail}`);
+    }
+  }
+  const summary = [...counts.entries()]
+    .map(([status, count]) => `${count} ${status}`)
+    .join(", ");
+  return notable.length > 0 ? `${summary} (${notable.join("; ")})` : summary;
+}
+
+/**
+ * Renders the human-meaningful body of a briefing (summary, needsYou,
+ * workstreams, checks) so the sage can see what it asked the user without
+ * having to reconstruct the card from scratch.
+ */
+export function formatBriefingBody(
+  data: BriefingData,
+  options: { detailed?: boolean; indent?: string } = {},
+): string[] {
+  const { detailed = true, indent = "  " } = options;
+  const lines: string[] = [];
+
+  if (data.summary) {
+    const summary = compactText(
+      data.summary,
+      detailed ? undefined : MAX_OLDER_SUMMARY_CHARS,
+    );
+    if (summary !== "") lines.push(`${indent}Summary: ${summary}`);
+  }
+
+  if (data.needsYou.length > 0) {
+    lines.push(`${indent}Needs you:`);
+    for (const item of data.needsYou) {
+      lines.push(`${indent}- ${compactText(item)}`);
+    }
+  }
+
+  if (detailed && data.items.length > 0) {
+    lines.push(`${indent}Workstreams:`);
+    const shown = data.items.slice(0, MAX_CONTEXT_ITEMS);
+    for (const item of shown) {
+      const itemSummary = compactText(item.summary, MAX_ITEM_SUMMARY_CHARS);
+      const suffix = itemSummary !== "" ? `: ${itemSummary}` : "";
+      lines.push(`${indent}- [${item.status}] ${compactText(item.name)}${suffix}`);
+    }
+    if (data.items.length > shown.length) {
+      lines.push(`${indent}- (+${data.items.length - shown.length} more)`);
+    }
+  }
+
+  if (detailed) {
+    const checksLine = formatChecksLine(data.checks);
+    if (checksLine !== null) lines.push(`${indent}Checks: ${checksLine}`);
+  }
+
+  return lines;
+}
+
+/**
+ * Tool return text for `sage_briefing`. Includes a compact snapshot of the
+ * briefing's content so the echo stored in the chat log retains it for memory
+ * summaries and `sage_zoom`.
+ */
+export function formatBriefingReceipt(
+  briefing: Briefing,
+  created: boolean,
+): string {
+  const header = created
+    ? `Briefing "${briefing.data.title}" (${briefing.id}) posted. Reuse id "${briefing.id}" to update this card in place.`
+    : `Briefing "${briefing.data.title}" (${briefing.id}) updated (update #${briefing.updateCount}, ${briefing.rolledMessageIds.length} prior messages rolled into history).`;
+  const body = formatBriefingBody(briefing.data, { detailed: true, indent: "" });
+  return body.length > 0 ? [header, ...body].join("\n") : header;
+}
 
 interface BriefingRow {
   sage: string;
@@ -321,13 +411,21 @@ export class BriefingStore {
       lines.push(
         "Recent briefings (pass id to sage_briefing to update in place and pull to latest):",
       );
-      for (const briefing of recent.reverse()) {
+      const newestFirst = [...recent].reverse();
+      for (let index = 0; index < newestFirst.length; index++) {
+        const briefing = newestFirst[index]!;
         const isUnread = lastSeenI === null || briefing.updatedI > lastSeenI;
         const tag = isUnread
           ? "UNREAD — prefer updating this id if this turn continues the same workstream"
           : "read";
         const meta = `status: ${briefing.data.status}, updates: ${briefing.updateCount}`;
         lines.push(`- ${briefing.id} ("${briefing.data.title}", ${meta}, ${tag})`);
+        lines.push(
+          ...formatBriefingBody(briefing.data, {
+            detailed: index === 0 || isUnread,
+            indent: "  ",
+          }),
+        );
       }
     }
 

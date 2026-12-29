@@ -1,31 +1,34 @@
-import { useState, type ComponentType } from "react";
+import { useState, type ComponentType, type ReactNode } from "react";
 import { systemIssueSource, type ParsedSystemIssue } from "./system-issue";
+import { sageColor, type PaletteRole } from "./palette";
 
-// Mix into BB's foreground so a theme override also sets the contrast.
-const issueStyles = {
+// Pull tones from Sages' active palette, mixed with BB's foreground for contrast.
+const issueStyles: Record<
+  string,
+  { role?: PaletteRole; icon: ReactNode }
+> = {
   inefficiency: {
-    tone: "text-[color:color-mix(in_srgb,var(--foreground)_60%,#dc8700)]",
+    role: "warning",
     icon: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
   },
   friction: {
-    tone: "text-[color:color-mix(in_srgb,var(--foreground)_60%,#f43f5e)]",
+    role: "danger",
     icon: <path d="M9 3h6l6 6v6l-6 6H9l-6-6V9z M12 8v5m0 3h.01" />,
   },
   architecture: {
-    tone: "text-[color:color-mix(in_srgb,var(--foreground)_60%,#9654ff)]",
+    role: "secondary",
     icon: <path d="m12 3 10 5-10 5L2 8z M2 12l10 5 10-5 M2 16l10 5 10-5" />,
   },
   pipeline: {
-    tone: "text-[color:color-mix(in_srgb,var(--foreground)_60%,#009c91)]",
+    role: "primary",
     icon: <><circle cx="5" cy="6" r="3" /><circle cx="19" cy="18" r="3" />
       <path d="M8 6h8a3 3 0 0 1 0 6H8a3 3 0 0 0 0 6h8" /></>,
   },
   tooling: {
-    tone: "text-[color:color-mix(in_srgb,var(--foreground)_60%,#2684ff)]",
+    role: "info",
     icon: <path d="M21 7a6 6 0 0 1-7.7 7.7l-6 6a2.8 2.8 0 0 1-4-4l6-6A6 6 0 0 1 17 3l-4 4 4 4z" />,
   },
   other: {
-    tone: "text-[color:color-mix(in_srgb,var(--foreground)_60%,#75869e)]",
     icon: <><circle cx="12" cy="12" r="9" /><path d="M12 8h.01 M12 12v4" /></>,
   },
 };
@@ -37,9 +40,9 @@ export function SystemIssueCard({
   openThread: (id: string) => void;
   Markdown: ComponentType<{ content: string }>;
 }) {
-  const { tone, icon } = Object.hasOwn(issueStyles, issue.kind)
-    ? issueStyles[issue.kind as keyof typeof issueStyles]
-    : issueStyles.other;
+  const { role, icon } = Object.hasOwn(issueStyles, issue.kind)
+    ? issueStyles[issue.kind]!
+    : issueStyles.other!;
   const [open, setOpen] = useState(false);
   const { fields, extra } = systemIssueSource(issue);
   const { reporter, system, thread, project, provider, owner } = fields;
@@ -58,7 +61,10 @@ export function SystemIssueCard({
     <article className="min-w-0 max-w-full self-stretch overflow-hidden rounded-xl border border-border bg-background text-sm text-foreground [overflow-wrap:anywhere]">
       <div className="space-y-1 px-4 py-3">
         <div className="text-xs font-medium text-muted-foreground">
-          <span className={`inline-flex max-w-full items-center gap-1.5 align-middle font-semibold ${tone}`}>
+          <span
+            className="inline-flex max-w-full items-center gap-1.5 align-middle font-semibold text-muted-foreground"
+            style={role ? { color: sageColor.text(role) } : undefined}
+          >
             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24"
               fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"
               strokeLinejoin="round" className="shrink-0">
@@ -78,8 +84,12 @@ export function SystemIssueCard({
             {open ? "Hide details" : "Show details"}
           </button>
         ) : null}
-        <button type="button" onClick={() => openThread(issue.threadId)}
-          className={`${action} ml-auto text-[color:color-mix(in_srgb,var(--foreground)_55%,#2684ff)]`}>
+        <button
+          type="button"
+          onClick={() => openThread(issue.threadId)}
+          className={`${action} ml-auto`}
+          style={{ color: sageColor.text("info") }}
+        >
           Open thread
         </button>
       </div>

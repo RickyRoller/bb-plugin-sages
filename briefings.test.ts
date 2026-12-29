@@ -10,7 +10,12 @@ import {
   resolveProgress,
   type TranscriptMessage,
 } from "./briefing-contract.ts";
-import { BRIEFING_MIGRATIONS, BriefingStore } from "./briefings.ts";
+import {
+  BRIEFING_MIGRATIONS,
+  BriefingStore,
+  formatBriefingBody,
+  formatBriefingReceipt,
+} from "./briefings.ts";
 
 function setupDb() {
   const db = new Database(":memory:");
@@ -176,6 +181,81 @@ test("turnContext reports read watermark and flags unread vs read briefings", ()
     assert.match(readCtx, /read up to message 1/);
     assert.match(readCtx, new RegExp(`${briefing.id}.*, read\\)`));
     assert.doesNotMatch(readCtx, /UNREAD/);
+  } finally {
+    chat.dispose();
+  }
+});
+
+test("turnContext includes summary, needsYou, workstreams, and checks for recent briefings", () => {
+  const { chat, store } = setupDb();
+  try {
+    chat.append("user", "Run stage 1");
+    const older = store.upsert({
+      sageId: "sage-1",
+      input: briefingToolInputSchema.parse({
+        title: "Stage 1",
+        status: "ready",
+        summary: "Completed stage 1 baseline.",
+        needsYou: ["Confirm stage 1 sign-off"],
+        items: [{ name: "Stage 1 build", status: "done", summary: "Compiled cleanly" }],
+      }),
+      turnStart: 0,
+      messageCount: chat.stats().messages,
+      now: "2026-12-04T10:00:00.000Z",
+    });
+
+    chat.append("user", "Run stage 2");
+    const latest = store.upsert({
+      sageId: "sage-1",
+      input: briefingToolInputSchema.parse({
+        title: "Stage 2 PASS",
+        status: "ready",
+        summary: "Stage 2 merged on main rev 180.",
+        needsYou: [
+          "Pick Stage 3 track: (A) Look-dev or (B) RBAN cloak",
+          "Optional: run Linux playtest",
+        ],
+        items: [
+          { name: "Mutable harness", status: "done", summary: "Merged rev 180" },
+          { name: "UE5 packaging", status: "working", summary: "Running shaders" },
+        ],
+        checks: [
+          { name: "typecheck", status: "pass" },
+          { name: "smoke", status: "fail", detail: "1 timeout" },
+        ],
+      }),
+      turnStart: 1,
+      messageCount: chat.stats().messages,
+      now: "2026-12-04T10:05:00.000Z",
+    });
+
+    const ctx = store.turnContext("sage-1", 1, chat.stats().messages);
+    assert.ok(ctx !== null);
+    // Latest briefing includes full details (summary, needsYou, workstreams, checks).
+    assert.match(ctx, new RegExp(latest.briefing.id));
+    assert.match(ctx, /Summary: Stage 2 merged on main rev 180\./);
+    assert.match(ctx, /Pick Stage 3 track: \(A\) Look-dev or \(B\) RBAN cloak/);
+    assert.match(ctx, /Optional: run Linux playtest/);
+    assert.match(ctx, /- \[done\] Mutable harness: Merged rev 180/);
+    assert.match(ctx, /- \[working\] UE5 packaging: Running shaders/);
+    assert.match(ctx, /Checks: 1 pass, 1 fail \(smoke: 1 timeout\)/);
+
+    // Older read briefing keeps summary + needsYou, omits workstreams/checks.
+    assert.match(ctx, new RegExp(older.briefing.id));
+    assert.match(ctx, /Summary: Completed stage 1 baseline\./);
+    assert.match(ctx, /Confirm stage 1 sign-off/);
+    assert.doesNotMatch(ctx, /Stage 1 build/);
+
+    // Tool receipt includes the briefing body so chat memory + sage_zoom retain it.
+    const receipt = formatBriefingReceipt(latest.briefing, true);
+    assert.match(receipt, /Briefing "Stage 2 PASS"/);
+    assert.match(receipt, /Pick Stage 3 track: \(A\) Look-dev or \(B\) RBAN cloak/);
+    assert.match(receipt, /- \[done\] Mutable harness: Merged rev 180/);
+    assert.match(receipt, /Checks: 1 pass, 1 fail \(smoke: 1 timeout\)/);
+
+    const compactOnly = formatBriefingBody(older.briefing.data, { detailed: false });
+    assert.ok(compactOnly.some((line) => line.includes("Confirm stage 1 sign-off")));
+    assert.ok(!compactOnly.some((line) => line.includes("Stage 1 build")));
   } finally {
     chat.dispose();
   }

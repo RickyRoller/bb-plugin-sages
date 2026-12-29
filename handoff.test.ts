@@ -18,7 +18,11 @@ const sage = (id: string, name: string, fields: Record<string, unknown> = {}) =>
 });
 
 /** The sages plugin with sage "s1" (turn "turn-1") and sage "s2" (turn "turn-2"). */
-async function setup(options: { envoy?: boolean; envoyProjectId?: string } = {}) {
+async function setup(options: {
+  envoy?: boolean;
+  envoyProjectId?: string;
+  handoffDelivery?: (input: Record<string, unknown>) => "started" | "steered" | "queued" | undefined;
+} = {}) {
   let workers = 0;
   const handoffs: Record<string, unknown>[] = [];
   /** Worker threads still running or with queued messages; the Envoy's turn is live. */
@@ -61,7 +65,11 @@ async function setup(options: { envoy?: boolean; envoyProjectId?: string } = {})
           if (args.method === "specialists_list") return { specialists: [] };
           if (args.method !== "specialists_handoff") return { ok: true };
           handoffs.push(args.input);
-          return { threadId: args.input.thread ?? `worker-${++workers}` };
+          const delivery = options.handoffDelivery?.(args.input);
+          return {
+            threadId: args.input.thread ?? `worker-${++workers}`,
+            ...(delivery === undefined ? {} : { delivery }),
+          };
         },
       },
     } as any,
@@ -357,6 +365,94 @@ test("a specialist switching environment directories stays tracked until its con
     assert.match(
       s.reports()[0]!,
       /^\[game-developer\] report \(thread worker-1\):\nSpear pacing tuned and verified\./,
+    );
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("a steered follow-up forwards mode, does not inflate queued count, and reports delivery", async () => {
+  let nextDelivery: "started" | "steered" | "queued" = "started";
+  const s = await setup({ handoffDelivery: () => nextDelivery });
+  try {
+    await s.handoff({ specialist: "game-developer", task: "Build v1" });
+    s.busy.add("worker-1");
+
+    // Steer mid-turn: joins the running turn, so queued stays 0.
+    nextDelivery = "steered";
+    const steered = await s.handoff({
+      specialist: "game-developer",
+      task: "Also support Anim Lab",
+      thread: "worker-1",
+      mode: "steer",
+    });
+    assert.equal(steered.isError, false);
+    assert.equal(s.handoffs.at(-1)!.mode, "steer");
+    assert.match(steered.text, /^Steered game-developer's active turn in thread worker-1/);
+
+    // Single idle completes the steered turn and stops tracking the worker.
+    s.busy.delete("worker-1");
+    await s.idle("worker-1", "Done with Anim Lab included");
+    assert.equal(s.reports().length, 1);
+    assert.match(s.reports()[0]!, /Done with Anim Lab included/);
+    await s.idle("worker-1", "stray idle");
+    assert.equal(s.reports().length, 1);
+
+    // If steering falls back to queueing, queued increments so both turns report.
+    nextDelivery = "started";
+    await s.handoff({ specialist: "game-developer", task: "Turn 1", thread: "worker-1" });
+    s.busy.add("worker-1");
+    nextDelivery = "queued";
+    const fallback = await s.handoff({
+      specialist: "game-developer",
+      task: "Turn 2",
+      thread: "worker-1",
+      mode: "steer",
+    });
+    assert.equal(fallback.isError, false);
+    assert.match(
+      fallback.text,
+      /^Queued the follow-up for game-developer behind its active turn in thread worker-1 \(steering mid-turn was not supported/,
+    );
+    await s.idle("worker-1", "Turn 1 done");
+    s.busy.delete("worker-1");
+    await s.idle("worker-1", "Turn 2 done");
+    assert.deepEqual(
+      s.reports().slice(1).map((r) => r.split("\n")[1]),
+      ["Turn 1 done", "Turn 2 done"],
+    );
+
+    // Reject mode without thread.
+    const bad = await s.handoff({
+      specialist: "game-developer",
+      task: "New task",
+      mode: "steer",
+    });
+    assert.equal(bad.isError, true);
+    assert.match(bad.text, /only applies when `thread` is provided/);
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
+
+test("an Envoy's lane follow-up forwards mode and reports steered delivery", async () => {
+  const s = await setup({ envoy: true, handoffDelivery: () => "steered" });
+  try {
+    const result = await s.handoff(
+      {
+        specialist: "device-validator",
+        task: "Check landscape too",
+        lane: "UI",
+        thread: "worker-9",
+        mode: "steer",
+      },
+      "turn-e",
+    );
+    assert.equal(result.isError, false);
+    assert.equal(s.handoffs[0]!.mode, "steer");
+    assert.match(
+      result.text,
+      /^Steered device-validator's active turn in thread worker-9, under the lane "UI"/,
     );
   } finally {
     await s.harness.lifecycle.dispose();

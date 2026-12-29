@@ -16,7 +16,11 @@ import {
   briefingToolInputSchema,
   briefingWithHistorySchema,
 } from "./briefing-contract.ts";
-import { BRIEFING_MIGRATIONS, BriefingStore } from "./briefings.ts";
+import {
+  BRIEFING_MIGRATIONS,
+  BriefingStore,
+  formatBriefingReceipt,
+} from "./briefings.ts";
 import { BRIEFING_MEDIA_ROUTE, BriefingMediaStore } from "./briefing-media.ts";
 import {
   ENVOY_USAGE,
@@ -55,6 +59,11 @@ import {
   systemIssueTarget,
   type SystemIssueCaller,
 } from "./system-issue.ts";
+import {
+  DEFAULT_PALETTE_COLORS,
+  paletteColorsSchema,
+  paletteIdSchema,
+} from "./palette.ts";
 import {
   WATCH_DESCRIPTION,
   WATCH_INSTRUCTIONS,
@@ -154,13 +163,6 @@ const specialistRunSchema = z.object({
   endedAt: z.number().nullable(),
 });
 export type SpecialistRun = z.infer<typeof specialistRunSchema>;
-const appearanceColorsSchema = z.object({
-  projectColor: z.string(),
-  branchColor: z.string(),
-  threadColor: z.string(),
-  childThreadColor: z.string(),
-});
-export type AppearanceColors = z.infer<typeof appearanceColorsSchema>;
 const listedSageSchema = sageSchema.extend({
   stats: statsSchema,
   specialists: z.array(specialistRunSchema),
@@ -214,6 +216,10 @@ const preferencesSchema = z.object({
     .default({}),
   /** Envoy badge sources left off sidebar rows: "issue" or a plugin id. */
   hiddenEnvoyBadges: z.array(z.string().max(200)).max(100).default([]),
+  /** Standardized color palette for Sages UI elements. */
+  colorPalette: paletteIdSchema.default("default"),
+  /** Custom semantic accent colors used when colorPalette is "custom". */
+  customPalette: paletteColorsSchema.default(DEFAULT_PALETTE_COLORS),
 });
 export type Preferences = z.infer<typeof preferencesSchema>;
 
@@ -235,6 +241,8 @@ export const rpcContract = defineRpcContract({
         .record(z.string().min(1), z.string().min(1))
         .optional(),
       hiddenEnvoyBadges: z.array(z.string().max(200)).max(100).optional(),
+      colorPalette: paletteIdSchema.optional(),
+      customPalette: paletteColorsSchema.optional(),
     }),
     output: preferencesSchema,
   },
@@ -248,10 +256,6 @@ export const rpcContract = defineRpcContract({
         }),
       ),
     }),
-  },
-  sages_appearance: {
-    input: z.null(),
-    output: appearanceColorsSchema,
   },
   sages_list: {
     input: z.null(),
@@ -380,6 +384,7 @@ const sleep = (ms: number) =>
 
 /** Realtime channel app.tsx listens on. */
 const SAGES_CHANGED = "sages-changed";
+const PREFERENCES_CHANGED = "preferences-changed";
 const ZOOM_TOOL = "sage_zoom";
 const DATE_TOOL = "sage_date";
 const HANDOFF_TOOL = "sage_handoff";
@@ -2305,6 +2310,7 @@ export default async function plugin(bb: BbPluginApi) {
       const next = preferencesSchema.parse({ ...preferences, ...patch });
       await bb.storage.kv.set("preferences", next);
       preferences = next;
+      bb.realtime.publish(PREFERENCES_CHANGED, {});
       if (patch.hiddenEnvoyBadges) nudgeSidebar(bb);
       return preferences;
     },
@@ -2313,34 +2319,6 @@ export default async function plugin(bb: BbPluginApi) {
         (project) => ({ id: project.id, name: project.name }),
       ),
     }),
-    sages_appearance: async () => {
-      try {
-        const result = await bb.sdk.plugins.callRpc({
-          pluginId: "sidebar-thread-details",
-          method: "getAppearance",
-          input: {},
-          outputSchema: z.looseObject({
-            projectColor: z.string(),
-            branchColor: z.string(),
-            threadColor: z.string(),
-            childThreadColor: z.string(),
-          }),
-        });
-        return {
-          projectColor: result.projectColor,
-          branchColor: result.branchColor,
-          threadColor: result.threadColor,
-          childThreadColor: result.childThreadColor,
-        };
-      } catch {
-        return {
-          projectColor: "",
-          branchColor: "",
-          threadColor: "",
-          childThreadColor: "",
-        };
-      }
-    },
     sages_list: async () => {
       const runsBySage = new Map(
         sages.map((sage) => [sage.id, specialistRuns(sage.id)]),
@@ -2528,6 +2506,32 @@ export default async function plugin(bb: BbPluginApi) {
     execute: ({ id, chat }, { threadId }) =>
       toolResult(async () => (await chatOfThread(threadId, chat)).date(id)),
   });
+  const followUpModeSchema = z.enum(["steer", "queue"]);
+  type FollowUpMode = z.infer<typeof followUpModeSchema>;
+  const followUpDeliverySchema = z.enum(["started", "steered", "queued"]);
+  type FollowUpDelivery = z.infer<typeof followUpDeliverySchema>;
+
+  function formatFollowUpHeadline(
+    specialist: string,
+    workerId: string,
+    delivery: FollowUpDelivery | undefined,
+    requestedMode: FollowUpMode,
+    laneName?: string,
+  ): string {
+    const lanePart = laneName === undefined ? "" : `, under the lane "${laneName}"`;
+    const refPart =
+      delivery === "queued" && requestedMode === "steer"
+        ? ` (steering mid-turn was not supported; reference it to the user as @thread:${workerId})`
+        : ` (reference it to the user as @thread:${workerId})`;
+    if (delivery === "steered") {
+      return `Steered ${specialist}'s active turn in thread ${workerId}${lanePart}${refPart}.`;
+    }
+    if (delivery === "queued") {
+      return `Queued the follow-up for ${specialist} behind its active turn in thread ${workerId}${lanePart}${refPart}.`;
+    }
+    return `Sent the follow-up to ${specialist} in thread ${workerId}${lanePart}${refPart}.`;
+  }
+
   /**
    * An Envoy's chat hands a specialist to one of its lanes: the specialist
    * is the lane's child, in its worktree, so it shows under the lane and
@@ -2540,6 +2544,7 @@ export default async function plugin(bb: BbPluginApi) {
     task: string,
     which: string,
     thread: string | undefined,
+    mode: FollowUpMode | undefined,
   ): Promise<string> {
     const envoy = envoys.get(envoyId);
     if (envoy === null) throw new Error("This Envoy no longer exists");
@@ -2549,7 +2554,7 @@ export default async function plugin(bb: BbPluginApi) {
       envoy.lanes.find((each) => each.replacedBy === null && each.name.toLowerCase() === key);
     if (!lane?.threadId)
       throw new Error(`No open lane "${which}"; the lanes are listed after the view`);
-    const { threadId: workerId } = await bb.sdk.plugins.callRpc({
+    const { threadId: workerId, delivery } = await bb.sdk.plugins.callRpc({
       pluginId: "specialists",
       method: "specialists_handoff",
       input: {
@@ -2560,13 +2565,27 @@ export default async function plugin(bb: BbPluginApi) {
         parentThreadId: lane.threadId,
         requestedBy: `The Envoy "${envoy.name}", for its lane "${lane.name}"`,
         ...(thread === undefined ? {} : { thread }),
+        ...(mode === undefined ? {} : { mode }),
       },
-      outputSchema: z.object({ threadId: z.string() }),
+      outputSchema: z.object({
+        threadId: z.string(),
+        delivery: followUpDeliverySchema.optional(),
+      }),
     });
+    const headline =
+      thread === undefined
+        ? `Handed off to ${specialist} in thread ${workerId}, under the lane "${lane.name}" (reference it to the user as @thread:${workerId}).`
+        : formatFollowUpHeadline(
+            specialist,
+            workerId,
+            delivery,
+            mode ?? "queue",
+            lane.name,
+          );
     return [
-      `${thread === undefined ? "Handed off" : "Sent the follow-up"} to ${specialist} in thread ${workerId}, under the lane "${lane.name}" (reference it to the user as @thread:${workerId}).`,
+      headline,
       `The lane hears its result, and its report reaches this chat as a message starting "[lane ${lane.name}]". Do not wait for it or do its work meanwhile.`,
-      `For follow-up work for ${specialist}, call sage_handoff again with this lane and \`thread: "${workerId}"\` so it keeps its context.`,
+      `For follow-up work for ${specialist}, call sage_handoff again with this lane and \`thread: "${workerId}"\` (and \`mode: "steer"\` to redirect an active turn or \`mode: "queue"\` to wait for it to finish) so it keeps its context.`,
     ].join("\n");
   }
   /** A project by id or unambiguous name (case-insensitive), personal included. */
@@ -2621,6 +2640,11 @@ export default async function plugin(bb: BbPluginApi) {
         .describe(
           "The id of an existing thread for this specialist: sends the task there as a follow-up so it keeps its context (devices, files, findings) instead of spawning a fresh thread. Omit to start a new thread for unrelated work.",
         ),
+      mode: followUpModeSchema
+        .optional()
+        .describe(
+          'Only valid with `thread`: how to deliver the follow-up if the specialist is still running a turn. Use "steer" to inject into the active turn right away (for scope changes, course corrections, or urgent updates to in-flight work; falls back to queueing if the provider does not support steering, or starts a new turn if idle). Use "queue" (default) to wait until the current turn finishes before starting this follow-up (for independent next steps).',
+        ),
       project: z
         .string()
         .trim()
@@ -2630,7 +2654,7 @@ export default async function plugin(bb: BbPluginApi) {
           "A project id or name (case-insensitive) to run the specialist in, in that project's base checkout, when the work is in another project than your workspace's. An Envoy's chat without a lane defaults to the Envoy's project. Cannot be combined with lane or thread.",
         ),
     }),
-    execute: ({ specialist, task, lane, thread, project }, { threadId }) =>
+    execute: ({ specialist, task, lane, thread, mode, project }, { threadId }) =>
       toolResult(async () => {
         const sage = await sageOfTurn(threadId);
         const sageId = sage.id;
@@ -2638,8 +2662,12 @@ export default async function plugin(bb: BbPluginApi) {
           throw new Error(
             "A lane or follow-up thread already has its workspace: omit project, or omit lane and thread to start a new handoff in that project.",
           );
+        if (mode !== undefined && thread === undefined)
+          throw new Error(
+            "Follow-up `mode` only applies when `thread` is provided. Omit `mode` to start a new handoff.",
+          );
         if (sage.envoyId !== null && lane !== undefined)
-          return laneHandoff(sage.envoyId, specialist, task, lane, thread);
+          return laneHandoff(sage.envoyId, specialist, task, lane, thread, mode);
         if (thread !== undefined) {
           const owner =
             workers.get(thread)?.sageId ??
@@ -2667,7 +2695,7 @@ export default async function plugin(bb: BbPluginApi) {
         // No parent thread: bb would report the result to this turn's
         // thread, which a later message may have replaced. The report is
         // delivered to the sage's chat instead.
-        const { threadId: workerId } = await bb.sdk.plugins.callRpc({
+        const { threadId: workerId, delivery } = await bb.sdk.plugins.callRpc({
           pluginId: "specialists",
           method: "specialists_handoff",
           input: {
@@ -2680,21 +2708,36 @@ export default async function plugin(bb: BbPluginApi) {
                 ? `The sage "${sage.name}" (a long-running chat agent)`
                 : `The Envoy "${sage.name}"`,
             ...(thread === undefined ? {} : { thread }),
+            ...(mode === undefined ? {} : { mode }),
           },
-          outputSchema: z.object({ threadId: z.string() }),
+          outputSchema: z.object({
+            threadId: z.string(),
+            delivery: followUpDeliverySchema.optional(),
+          }),
         });
         const listed = known?.find(
           (each) =>
             each.name.toLowerCase() === specialist.toLowerCase() &&
             (each.projectId === null || each.projectId === projectId),
         );
+        const existing = workers.get(workerId);
+        // A steered follow-up joins the currently running turn rather than
+        // creating an additional queued turn behind it.
+        const queued =
+          existing === undefined
+            ? 0
+            : delivery === "steered"
+              ? (existing.queued ?? 0)
+              : (existing.queued ?? 0) + 1;
         workers.set(workerId, {
           sageId,
           specialist,
-          startedAt: Date.now(),
+          startedAt:
+            delivery === "steered" && existing?.startedAt != null
+              ? existing.startedAt
+              : Date.now(),
           model: listed === undefined ? null : modelLabel(listed),
-          // Still running: the follow-up queues behind its current turn.
-          queued: (workers.get(workerId)?.queued ?? -1) + 1,
+          queued,
         });
         finished.delete(workerId);
         await saveWorkers();
@@ -2703,10 +2746,14 @@ export default async function plugin(bb: BbPluginApi) {
           await bb.storage.kv.set(`handoff:${workerId}`, sageId);
         publish();
         nudgeSidebar(bb);
+        const headline =
+          thread === undefined
+            ? `Handed off to ${specialist} in thread ${workerId} (reference it to the user as @thread:${workerId}).`
+            : formatFollowUpHeadline(specialist, workerId, delivery, mode ?? "queue");
         return [
-          `${thread === undefined ? "Handed off" : "Sent the follow-up"} to ${specialist} in thread ${workerId} (reference it to the user as @thread:${workerId}).`,
+          headline,
           `Its report reaches this chat as a message starting "[${specialist}]". Do not wait for it or do its work meanwhile.`,
-          `For follow-up work for ${specialist}, call sage_handoff again with \`thread: "${workerId}"\` so it keeps its context.`,
+          `For follow-up work for ${specialist}, call sage_handoff again with \`thread: "${workerId}"\` (and \`mode: "steer"\` to redirect an active turn or \`mode: "queue"\` to wait for it to finish) so it keeps its context.`,
         ].join("\n");
       }),
   });
@@ -2945,9 +2992,7 @@ export default async function plugin(bb: BbPluginApi) {
             turnBriefings.set(current.id, activeIds);
           }
           publish();
-          return created
-            ? `Briefing "${briefing.data.title}" (${briefing.id}) posted. Reuse id "${briefing.id}" to update this card in place.`
-            : `Briefing "${briefing.data.title}" (${briefing.id}) updated (update #${briefing.updateCount}, ${briefing.rolledMessageIds.length} prior messages rolled into history).`;
+          return formatBriefingReceipt(briefing, created);
         });
       }),
   });
