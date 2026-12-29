@@ -1,11 +1,13 @@
 // --- Sage / Acolyte header options menu ---
 // Collapses New acolyte / Close acolyte, Edit, and Delete into a single
 // header overflow button to keep the header uncluttered on mobile and desktop.
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { usePortalScopeProps } from "@/lib/portal-scope";
+import { pillToneStyle, sageColor } from "./palette";
+import { usePaletteStyle } from "./palette-context";
 
 const CONTENT_CLASS =
   "z-50 flex w-48 max-w-[calc(100vw-1rem)] flex-col rounded-md border border-border bg-popover p-1 text-sm text-popover-foreground shadow-md outline-none data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95";
@@ -13,11 +15,13 @@ const CONTENT_CLASS =
 function OptionItem({
   icon,
   label,
+  trailing,
   destructive = false,
   onSelect,
 }: {
   icon: "GitBranch" | "Archive" | "Edit" | "Trash2" | "Eye";
   label: string;
+  trailing?: ReactNode;
   destructive?: boolean;
   onSelect: () => void;
 }) {
@@ -36,7 +40,8 @@ function OptionItem({
         name={icon}
         className={`size-3.5 shrink-0 ${destructive ? "text-destructive" : "text-muted-foreground"}`}
       />
-      <span className="truncate">{label}</span>
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {trailing}
     </button>
   );
 }
@@ -46,6 +51,7 @@ export function SageOptionsMenu({
   isAcolyte,
   canClose,
   watching = false,
+  watchFlagsCount = 0,
   onWatch,
   onNewAcolyte,
   onCloseAcolyte,
@@ -56,6 +62,7 @@ export function SageOptionsMenu({
   isAcolyte: boolean;
   canClose: boolean;
   watching?: boolean;
+  watchFlagsCount?: number;
   onWatch?: () => void;
   onNewAcolyte: () => void;
   onCloseAcolyte: () => void;
@@ -63,6 +70,7 @@ export function SageOptionsMenu({
   onDelete: () => void;
 }) {
   const portalScopeProps = usePortalScopeProps();
+  const paletteStyle = usePaletteStyle();
   const [open, setOpen] = useState(false);
 
   useEffect(() => {
@@ -80,10 +88,22 @@ export function SageOptionsMenu({
         <Button
           variant="ghost"
           size="icon"
-          className="size-7 shrink-0"
+          className="relative size-7 shrink-0"
           aria-label={isAcolyte ? "Acolyte options" : "Sage options"}
         >
           <Icon name="MoreHorizontal" className="size-4" />
+          {watching ? (
+            <span
+              aria-hidden="true"
+              data-sage-options-watch-dot=""
+              className="absolute right-1 top-1 size-1.5 rounded-full sm:hidden"
+              style={{
+                backgroundColor: sageColor.solid(
+                  watchFlagsCount > 0 ? "warning" : "success",
+                ),
+              }}
+            />
+          ) : null}
         </Button>
       </Popover.Trigger>
       <Popover.Portal>
@@ -96,11 +116,31 @@ export function SageOptionsMenu({
           sideOffset={6}
           collisionPadding={8}
           className={CONTENT_CLASS}
+          style={paletteStyle}
         >
           {onWatch ? (
             <OptionItem
               icon="Eye"
-              label={watching ? "Watcher settings" : "Watch"}
+              label={watching ? "Watching" : "Watch"}
+              trailing={
+                watching ? (
+                  <span className="flex shrink-0 items-center gap-1.5">
+                    {watchFlagsCount > 0 ? (
+                      <span
+                        className="rounded px-1 text-[10px] font-medium"
+                        style={pillToneStyle("warning")}
+                      >
+                        {watchFlagsCount}
+                      </span>
+                    ) : null}
+                    <span
+                      aria-hidden="true"
+                      className="size-1.5 rounded-full"
+                      style={{ backgroundColor: sageColor.solid("success") }}
+                    />
+                  </span>
+                ) : null
+              }
               onSelect={() => choose(onWatch)}
             />
           ) : null}

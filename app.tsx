@@ -832,42 +832,6 @@ function AcolyteClosing({
   );
 }
 
-/** The main chat's open acolytes, one chip each, above its composer. */
-function OpenAcolytes({ acolytes }: { acolytes: Sage[] }) {
-  const navigate = useBbNavigate();
-  if (acolytes.length === 0) return null;
-  return (
-    <div className="flex flex-wrap items-center gap-1.5 pb-2 text-xs text-muted-foreground">
-      <Icon name="GitBranch" className="size-3.5" />
-      {acolytes.map((acolyte) => (
-        <button
-          key={acolyte.id}
-          type="button"
-          onClick={() => toSage(navigate, acolyte.id)}
-          className="flex max-w-56 items-center gap-1.5 rounded-full border border-border/70 px-2 py-0.5 hover:bg-accent hover:text-foreground"
-        >
-          <span
-            aria-hidden="true"
-            className={`size-1.5 shrink-0 rounded-full ${acolyte.running || acolyte.closing ? "animate-pulse" : !acolyte.unread ? "bg-muted-foreground/40" : ""}`}
-            style={
-              acolyte.running || acolyte.closing
-                ? { backgroundColor: sageColor.solid("warning") }
-                : acolyte.unread
-                  ? {
-                      backgroundColor: sageColor.solid(
-                        acolyte.error === null ? "success" : "danger",
-                      ),
-                    }
-                  : undefined
-            }
-          />
-          <span className="truncate">{acolyte.name}</span>
-        </button>
-      ))}
-    </div>
-  );
-}
-
 /** Names a new acolyte and its focus, opened empty for the user to start. */
 function NewAcolyteForm({
   sage,
@@ -1706,6 +1670,7 @@ function SageChat({ sageId }: { sageId: string }) {
             isAcolyte={isAcolyte}
             canClose={isAcolyte && sage.archivedAt === null && !sage.closing}
             watching={Boolean(sage.watch?.active)}
+            watchFlagsCount={sage.watch?.active ? sage.watch.flagsCount : 0}
             onWatch={
               sage.archivedAt === null
                 ? () => setWatchOpen(true)
@@ -1834,7 +1799,6 @@ function SageChat({ sageId }: { sageId: string }) {
               : `The last turn failed: ${sage.error}`}
           </p>
         )}
-        <OpenAcolytes acolytes={openAcolytes} />
         {sage.archivedAt !== null || sage.closing || asking ? null : (
           // Its own box: the composer fills its parent's height, so lines
           // above it in a shared box would push its controls out of sight.

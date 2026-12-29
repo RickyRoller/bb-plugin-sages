@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import type { ListedSage, rpcContract } from "./server";
-import { pillToneStyle, sageColor } from "./palette";
+import { sageColor } from "./palette";
 import { usePaletteStyle } from "./palette-context";
 
 const CONTENT_CLASS =
@@ -61,35 +61,42 @@ export function SageWatchPopover({
     }
   };
 
+  const watchTitle = watch
+    ? `Watching (${watch.persistent ? "persistent" : "auto-disarm"})${
+        watch.flagsCount > 0
+          ? ` · ${watch.flagsCount} ${watch.flagsCount === 1 ? "flag" : "flags"}`
+          : ""
+      }`
+    : undefined;
+
   return (
     <Popover.Root open={open} onOpenChange={onOpenChange}>
-      <Popover.Trigger asChild>
-        {watch ? (
-          <Button
-            variant="ghost"
-            className="h-7 shrink-0 gap-1.5 px-2 text-xs text-foreground"
-            aria-label="Watcher active"
-            data-sage-watch-pill=""
-          >
-            <span
-              aria-hidden="true"
-              className="size-1.5 rounded-full"
-              style={{ backgroundColor: sageColor.solid("success") }}
-            />
-            <span>Watching</span>
-            {watch.flagsCount > 0 ? (
-              <span
-                className="rounded px-1 text-[10px] font-medium"
-                style={pillToneStyle("warning")}
+      <Popover.Anchor asChild>
+        <div className="flex h-7 shrink-0 items-center" title={watchTitle}>
+          {watch ? (
+            <Popover.Trigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="relative hidden size-7 shrink-0 text-muted-foreground hover:text-foreground sm:inline-flex"
+                aria-label={watchTitle}
+                data-sage-watch-pill=""
               >
-                {watch.flagsCount}
-              </span>
-            ) : null}
-          </Button>
-        ) : (
-          <span aria-hidden="true" className="h-7 w-0 shrink-0" />
-        )}
-      </Popover.Trigger>
+                <Icon name="Eye" className="size-3.5" />
+                <span
+                  aria-hidden="true"
+                  className="absolute right-1 top-1 size-1.5 rounded-full"
+                  style={{
+                    backgroundColor: sageColor.solid(
+                      watch.flagsCount > 0 ? "warning" : "success",
+                    ),
+                  }}
+                />
+              </Button>
+            </Popover.Trigger>
+          ) : null}
+        </div>
+      </Popover.Anchor>
       <Popover.Portal>
         <Popover.Content
           {...portalScopeProps}

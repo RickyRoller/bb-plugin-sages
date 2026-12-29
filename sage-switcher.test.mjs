@@ -339,3 +339,42 @@ test("SageOptionsMenu shows Close acolyte for open acolytes and hides it when cl
     archivedAcolyte.unmount();
   }
 });
+
+test("SageOptionsMenu surfaces active watcher status and flag count in the menu", async () => {
+  const calls = [];
+  const slot = await renderOptions({
+    sageId: "sage-watch",
+    isAcolyte: false,
+    canClose: false,
+    watching: true,
+    watchFlagsCount: 2,
+    onWatch: () => calls.push("watch"),
+    onNewAcolyte: () => {},
+    onCloseAcolyte: () => {},
+    onEdit: () => {},
+    onDelete: () => {},
+  });
+  try {
+    const trigger = slot.container.querySelector('button[aria-label="Sage options"]');
+    assert.ok(trigger);
+    assert.ok(trigger.querySelector("[data-sage-options-watch-dot]"));
+
+    await act(async () => {
+      fireEvent.click(trigger);
+    });
+    await waitFor(() => assert.ok(optionsMenu()));
+
+    const watchItem = buttonIn(optionsMenu(), "Watching");
+    assert.ok(watchItem);
+    assert.match(watchItem.textContent, /Watching/);
+    assert.match(watchItem.textContent, /2/);
+
+    await act(async () => {
+      fireEvent.click(watchItem);
+    });
+    assert.deepEqual(calls, ["watch"]);
+    await waitFor(() => assert.equal(optionsMenu(), null));
+  } finally {
+    slot.unmount();
+  }
+});
