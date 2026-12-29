@@ -56,6 +56,23 @@ import {
   type SystemIssueCaller,
 } from "./system-issue.ts";
 import {
+  WATCH_DESCRIPTION,
+  WATCH_INSTRUCTIONS,
+  WATCH_TOOL,
+  WATCHER_SYSTEM_PROMPT,
+  buildWatcherPrompt,
+  createThreadWatchState,
+  ingestThreadEvents,
+  parseWatcherVerdict,
+  sageWatchSchema,
+  shouldEvaluateThread,
+  verdictToSystemIssue,
+  watchToolParameters,
+  type RawThreadEvent,
+  type SageWatch,
+  type ThreadWatchState,
+} from "./watcher.ts";
+import {
   COMPACTION_PROMPT,
   HANDOFF_PROMPT,
   ACOLYTE_PROMPT,
@@ -111,6 +128,8 @@ const sageSchema = z.object({
     .object({ requestId: z.string(), error: z.string() })
     .nullable()
     .default(null),
+  /** Opt-in trajectory watcher for this sage/acolyte and its specialists. */
+  watch: sageWatchSchema.nullable().default(null),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -179,6 +198,8 @@ const summaryModelSchema = z
 /** Choices made with bb's own pickers, so they follow what bb has set up. */
 const preferencesSchema = z.object({
   summaryModel: summaryModelSchema.default(null),
+  /** The model that evaluates watched threads; null falls back to summaryModel, then the sage's own model. */
+  watcherModel: summaryModelSchema.default(null),
   /** The model an Envoy's chat runs on unless chosen in the composer; null for bb's default. */
   envoyModel: summaryModelSchema.default(null),
   /** The model Envoy lanes run on; null for the Envoy's own model. */
@@ -205,6 +226,7 @@ export const rpcContract = defineRpcContract({
     // No defaults here: a field left out keeps its saved value.
     input: z.object({
       summaryModel: summaryModelSchema.optional(),
+      watcherModel: summaryModelSchema.optional(),
       envoyModel: summaryModelSchema.optional(),
       laneModel: summaryModelSchema.optional(),
       readyHandoffSpecialist: z.string().optional(),
@@ -257,6 +279,15 @@ export const rpcContract = defineRpcContract({
       envoyInstructions: envoyInstructionsInput.optional(),
       projectId: z.string().nullable().optional(),
       hidden: z.boolean().optional(),
+    }),
+    output: sageSchema,
+  },
+  sages_watch: {
+    input: z.object({
+      id: z.string(),
+      active: z.boolean(),
+      persistent: z.boolean().optional(),
+      notes: z.string().trim().max(500).optional(),
     }),
     output: sageSchema,
   },
@@ -794,8 +825,9 @@ export default async function plugin(bb: BbPluginApi) {
     system: string,
     prompt: string,
     signal: AbortSignal,
+    choiceOverride?: (ModelChoice & { serviceTier?: string }) | null,
   ): Promise<string> {
-    const choice = preferences.summaryModel ?? turnModel(sageId);
+    const choice = choiceOverride ?? preferences.summaryModel ?? turnModel(sageId);
     try {
       const answer = await runDirect(choice, system, prompt, signal);
       if (answer !== null) return answer;
@@ -972,6 +1004,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const { threadId } = findSage(id);
     if (threadId !== null) bb.sdk.threads.archive({ threadId }).catch(() => {});
+    clearWatchStatesForSage(id);
     chatOf(id).destroy();
     chats.delete(id);
     briefings.deleteForSage(id);
@@ -1728,6 +1761,7 @@ export default async function plugin(bb: BbPluginApi) {
       dropIfSettled(threadId, kept);
     } else {
       workers.delete(threadId);
+      watchStates.delete(threadId);
     }
     saveWorkers().catch(() => {});
     if (worker.startedAt != null && queued === 0) {
@@ -1774,6 +1808,8 @@ export default async function plugin(bb: BbPluginApi) {
         // in the view at its next turn.
         chatOf(sageId).append("work", text);
         throw cause;
+      } finally {
+        await maybeAutoDisarmWatch(sageId).catch(() => {});
       }
     }).catch((cause) =>
       bb.log.warn(`could not deliver a specialist report: ${errorText(cause)}`),
@@ -1873,6 +1909,252 @@ export default async function plugin(bb: BbPluginApi) {
     ),
   );
 
+  // --- Opt-in trajectory watcher ---
+  const watchStates = new Map<string, ThreadWatchState>();
+  const watcherAbort = new AbortController();
+
+  function effectiveProjectIdForSage(sage: Sage): string | null {
+    if (sage.projectId) return sage.projectId;
+    if (sage.parentId !== null) {
+      const lead = sages.find((each) => each.id === sage.parentId);
+      if (lead?.projectId) return lead.projectId;
+    }
+    const defaultsProjectId = (sage.defaults as { projectId?: unknown } | null)
+      ?.projectId;
+    return typeof defaultsProjectId === "string" && defaultsProjectId
+      ? defaultsProjectId
+      : null;
+  }
+
+  function clearWatchStatesForSage(sageId: string): void {
+    for (const [threadId, state] of watchStates) {
+      if (state.sageId === sageId) watchStates.delete(threadId);
+    }
+  }
+
+  async function setSageWatch(
+    id: string,
+    opts: {
+      active: boolean;
+      persistent?: boolean;
+      notes?: string;
+      armedBy: "user" | "sage";
+    },
+  ): Promise<Sage> {
+    const sage = findSage(id);
+    if (!opts.active) {
+      clearWatchStatesForSage(sage.id);
+      return updateSage(sage.id, { watch: null });
+    }
+    if (sage.envoyId !== null) {
+      throw new Error("Envoys cannot use the sage watcher");
+    }
+    if (sage.archivedAt !== null) {
+      throw new Error("Archived acolytes cannot be watched");
+    }
+    const projectId = effectiveProjectIdForSage(sage);
+    const auditor = activeSystemIssueTarget(projectId);
+    if (auditor === null) {
+      throw new Error(
+        "No system auditor is configured for this project. Configure one in Sages settings first.",
+      );
+    }
+    if (auditor.id === sage.id) {
+      throw new Error(
+        `"${sage.name}" is the configured system auditor for this project and cannot watch itself.`,
+      );
+    }
+    const prev = sage.watch;
+    const nextWatch: SageWatch = {
+      active: true,
+      persistent: opts.persistent ?? prev?.persistent ?? false,
+      notes: opts.notes ?? prev?.notes ?? "",
+      armedAt: prev?.active ? prev.armedAt : new Date().toISOString(),
+      armedBy: prev?.active ? prev.armedBy : opts.armedBy,
+      lastCheckedAt: prev?.active ? prev.lastCheckedAt : null,
+      flagsCount: prev?.active ? prev.flagsCount : 0,
+    };
+    return updateSage(sage.id, { watch: nextWatch });
+  }
+
+  async function maybeAutoDisarmWatch(sageId: string): Promise<void> {
+    const sage = sages.find((each) => each.id === sageId);
+    if (!sage?.watch?.active || sage.watch.persistent) return;
+    if (sage.running || hasRunningSpecialists(sage.id)) return;
+    clearWatchStatesForSage(sage.id);
+    await updateSage(sage.id, { watch: null });
+  }
+
+  function watchedContextForThread(threadId: string): {
+    sage: Sage;
+    role: "sage" | "acolyte" | "specialist";
+    specialistName: string | null;
+  } | null {
+    const directSage = sageOfThread(threadId);
+    if (directSage?.watch?.active) {
+      return {
+        sage: directSage,
+        role: directSage.parentId === null ? "sage" : "acolyte",
+        specialistName: null,
+      };
+    }
+    const worker = workers.get(threadId);
+    if (worker) {
+      const owner = sages.find((each) => each.id === worker.sageId);
+      if (owner?.watch?.active) {
+        return {
+          sage: owner,
+          role: "specialist",
+          specialistName: worker.specialist,
+        };
+      }
+    }
+    return null;
+  }
+
+  function onWatchedThreadActivity(threadId: string): void {
+    const ctx = watchedContextForThread(threadId);
+    if (ctx === null) return;
+    void (async () => {
+      let state = watchStates.get(threadId);
+      if (!state || state.sageId !== ctx.sage.id) {
+        const threadMeta = await bb.sdk.threads
+          .get({ threadId })
+          .catch(() => null);
+        state = createThreadWatchState({
+          threadId,
+          sageId: ctx.sage.id,
+          role: ctx.role,
+          specialistName: ctx.specialistName,
+          title: threadMeta?.title ?? null,
+        });
+        watchStates.set(threadId, state);
+      }
+
+      // Drain new events since cursorSeq in pages.
+      for (;;) {
+        const events = await bb.sdk.threads.events.list({
+          threadId,
+          afterSeq: String(state.cursorSeq),
+          limit: String(EVENT_PAGE),
+          types: ["client/turn/requested", "item/completed"],
+        });
+        if (events.length === 0) break;
+        ingestThreadEvents(
+          state,
+          events as unknown as RawThreadEvent[],
+        );
+        if (events.length < EVENT_PAGE) break;
+      }
+
+      const currentSage = sages.find((each) => each.id === ctx.sage.id);
+      if (!currentSage?.watch?.active) return;
+
+      const now = Date.now();
+      const reason = shouldEvaluateThread(state, now);
+      if (reason === null) return;
+
+      state.checking = true;
+      state.stepsSinceCheck = 0;
+      state.lastCheckedAt = now;
+      try {
+        const prompt = buildWatcherPrompt({
+          state,
+          sageName: currentSage.name,
+          isAcolyte: currentSage.parentId !== null,
+          watchNotes: currentSage.watch.notes,
+          reason,
+        });
+        const choice =
+          preferences.watcherModel ??
+          preferences.summaryModel ??
+          turnModel(currentSage.id);
+        const raw = await runModel(
+          currentSage.id,
+          WATCHER_SYSTEM_PROMPT,
+          prompt,
+          watcherAbort.signal,
+          choice,
+        );
+        const checkedAt = new Date().toISOString();
+        const verdict = parseWatcherVerdict(raw);
+        const issue =
+          verdict === null
+            ? null
+            : verdictToSystemIssue(
+                verdict,
+                state,
+                currentSage.name,
+                currentSage.parentId !== null,
+              );
+
+        const latestSage = sages.find((each) => each.id === ctx.sage.id);
+        if (latestSage?.watch?.active) {
+          await updateSage(latestSage.id, {
+            watch: {
+              ...latestSage.watch,
+              lastCheckedAt: checkedAt,
+              flagsCount: latestSage.watch.flagsCount + (issue ? 1 : 0),
+            },
+          });
+        }
+
+        if (issue === null) return;
+
+        const projectId = effectiveProjectIdForSage(currentSage);
+        const target = activeSystemIssueTarget(projectId);
+        if (target === null || target.id === currentSage.id) return;
+
+        const [thread, project] = await Promise.all([
+          bb.sdk.threads.get({ threadId }).catch(() => null),
+          projectId
+            ? bb.sdk.projects.get({ projectId }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        const caller: SystemIssueCaller = {
+          threadId,
+          role: "watcher",
+          specialist: state.specialistName,
+          title: thread?.title ?? state.title,
+          project: project?.name ?? null,
+          provider: thread?.providerId ?? null,
+          watchedOwner: {
+            sageId: currentSage.id,
+            sageName: currentSage.name,
+            isAcolyte: currentSage.parentId !== null,
+          },
+        };
+        const entry = formatSystemIssue(issue, caller);
+        const notice = formatSystemIssueNotice(issue);
+        state.lastFlaggedAt = Date.now();
+        state.flaggedSummaries.push(issue.summary);
+        if (state.flaggedSummaries.length > 8) {
+          state.flaggedSummaries = state.flaggedSummaries.slice(-8);
+        }
+
+        await serial(target.id, async () => {
+          const freshTarget = activeSystemIssueTarget(projectId);
+          if (freshTarget?.id !== target.id) return;
+          try {
+            await deliver(target.id, threadId, notice, entry, "work");
+          } catch (cause) {
+            bb.log.warn(
+              `watcher could not actively deliver issue to ${target.name}: ${errorText(cause)}`,
+            );
+            chatOf(target.id).append("work", entry);
+            await updateSage(target.id, { unread: true });
+          }
+        });
+      } finally {
+        state.checking = false;
+      }
+    })().catch((cause) => {
+      if (!watcherAbort.signal.aborted) {
+        bb.log.warn(`watcher check failed for ${threadId}: ${errorText(cause)}`);
+      }
+    });
+  }
+
   function sageOfThread(threadId: string): Sage | undefined {
     return sages.find((sage) => sage.threadId === threadId);
   }
@@ -1884,7 +2166,10 @@ export default async function plugin(bb: BbPluginApi) {
       await after?.(sage);
     }).catch((cause) => bb.log.warn(`logging failed: ${errorText(cause)}`));
   }
-  bb.events.on("experimental_thread.events", ({ thread }) => follow(thread.id));
+  bb.events.on("experimental_thread.events", ({ thread }) => {
+    follow(thread.id);
+    onWatchedThreadActivity(thread.id);
+  });
   bb.events.on("thread.idle", ({ thread }) =>
     follow(thread.id, async (sage) => {
       await updateSage(sage.id, {
@@ -1904,18 +2189,22 @@ export default async function plugin(bb: BbPluginApi) {
               },
             }),
       });
+      watchStates.delete(thread.id);
+      await maybeAutoDisarmWatch(sage.id);
       // A hidden thread's runtime is released by hand; the thread is kept.
       await bb.sdk.threads.stop({ threadId: thread.id }).catch(() => {});
     }),
   );
   bb.events.on("thread.failed", ({ thread, error }) =>
-    follow(thread.id, (sage) =>
-      updateSage(sage.id, {
+    follow(thread.id, async (sage) => {
+      await updateSage(sage.id, {
         running: false,
         unread: true,
         error: error ?? "The turn failed",
-      }),
-    ),
+      });
+      watchStates.delete(thread.id);
+      await maybeAutoDisarmWatch(sage.id);
+    }),
   );
   // Catch up on what happened while the plugin was not loaded.
   for (const sage of sages) {
@@ -2090,6 +2379,8 @@ export default async function plugin(bb: BbPluginApi) {
       if (parentId !== undefined) await moveSage(id, parentId);
       return updateSage(id, patch);
     },
+    sages_watch: ({ id, active, persistent, notes }) =>
+      setSageWatch(id, { active, persistent, notes, armedBy: "user" }),
     sages_remove: async ({ id }) => ({ removed: await removeSage(id) }),
     sages_send: async ({ id, request, requestId }) => {
       findSage(id);
@@ -2855,6 +3146,41 @@ export default async function plugin(bb: BbPluginApi) {
           : `Logged system issue report to "${initialTarget.name}" (could not wake it immediately: ${fallbackError}). Continue your task.`;
       }),
   });
+  bb.agents.registerTool({
+    name: WATCH_TOOL,
+    description: WATCH_DESCRIPTION,
+    instructions: WATCH_INSTRUCTIONS,
+    presentation: {
+      label: {
+        pending: "Updating watcher",
+        completed: "Updated watcher",
+      },
+    },
+    parameters: watchToolParameters,
+    execute: (input, { threadId }) =>
+      toolResult(async () => {
+        const sage = await sageOfTurn(threadId);
+        if (sage === null) {
+          throw new Error("sage_watch can only be used inside a sage or acolyte turn.");
+        }
+        const updated = await setSageWatch(sage.id, {
+          active: input.action === "start",
+          persistent: input.persistent,
+          notes: input.notes,
+          armedBy: "sage",
+        });
+        if (!updated.watch?.active) {
+          return `Disarmed the trajectory watcher on "${updated.name}".`;
+        }
+        const mode = updated.watch.persistent
+          ? "persistent (stays armed until stopped)"
+          : "auto-disarm when this turn and all spawned specialists finish";
+        const notesSuffix = updated.watch.notes
+          ? ` Guardrails: "${updated.watch.notes}".`
+          : "";
+        return `Armed trajectory watcher on "${updated.name}" and any specialists you spawn (${mode}).${notesSuffix} Off-the-rails issues will be flagged to the project's Systems Auditor.`;
+      }),
+  });
   // A thread is a sage's turn when its metadata names a sage. The metadata
   // is writable by any client; all it unlocks is reading that sage's chat.
   bb.agents.configure((context) => {
@@ -2917,7 +3243,7 @@ export default async function plugin(bb: BbPluginApi) {
               ENVOY_TOOL,
             ]
           : [ZOOM_TOOL, DATE_TOOL, BRIEFING_TOOL, HANDOFF_TOOL, ENVOY_TOOL]),
-        ...(systemIssueOn ? [SYSTEM_ISSUE_TOOL] : []),
+        ...(systemIssueOn ? [SYSTEM_ISSUE_TOOL, WATCH_TOOL] : []),
       ],
       skills: [],
       instructions: sageInstructions(sage),
@@ -2925,6 +3251,8 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.onDispose(() => {
+    watcherAbort.abort();
+    watchStates.clear();
     if (publishTimer !== null) clearTimeout(publishTimer);
     for (const chat of chats.values()) chat.dispose();
   });
@@ -2939,6 +3267,7 @@ export default async function plugin(bb: BbPluginApi) {
     "  bb sages edit <sage-id> [--name <text>] [--topic <text>] [--instructions <text> | --instructions-file <path>] [--envoy-instructions <text> | --envoy-instructions-file <path>] [--project <project-id|none>] [--json]",
     "  bb sages send <sage-id> (<message> | --message-file <path>) [--json]",
     "  bb sages lead <sage-id> <lead-sage-id|none> [--json]",
+    "  bb sages watch <sage-id> [--notes <text>] [--persistent] [--off] [--json]",
     "  bb sages remove <sage-id> [--json]",
     ...ENVOY_USAGE.split("\n").slice(1),
   ].join("\n");
@@ -3005,21 +3334,32 @@ export default async function plugin(bb: BbPluginApi) {
         usage:
           "bb sages system-auditor [list | set <project-id> <sage-id> | clear <project-id>] [--json]",
       },
+      {
+        name: "watch",
+        summary:
+          "Arm or disarm the opt-in trajectory watcher on a sage or acolyte",
+        usage:
+          "bb sages watch <sage-id> [--notes <text>] [--persistent] [--off] [--json]",
+      },
     ],
     async run(argv, ctx) {
       if (argv[0] === "envoy") return envoys.runCli(argv.slice(1), ctx);
       const flags: Record<string, string> = {};
+      const boolFlags = new Set<string>();
       const args: string[] = [];
       let json = false;
       for (let index = 0; index < argv.length; index += 1) {
         const arg = argv[index]!;
         if (arg === "--json") json = true;
-        else if (
+        else if (arg === "--persistent" || arg === "--off") {
+          boolFlags.add(arg.slice(2));
+        } else if (
           arg === "--topic" ||
           arg === "--instructions" ||
           arg === "--project" ||
           arg === "--lead" ||
           arg === "--name" ||
+          arg === "--notes" ||
           arg === "--instructions-file" ||
           arg === "--envoy-instructions" ||
           arg === "--envoy-instructions-file" ||
@@ -3305,6 +3645,23 @@ export default async function plugin(bb: BbPluginApi) {
               );
             }
             break;
+          }
+          case "watch": {
+            const [id] = rest;
+            if (!id || rest.length !== 1) break;
+            const active = !boolFlags.has("off");
+            const updated = await setSageWatch(id, {
+              active,
+              persistent: boolFlags.has("persistent") ? true : undefined,
+              notes: flags.notes,
+              armedBy: "user",
+            });
+            return reply(
+              { sage: updated },
+              updated.watch?.active
+                ? `Watching ${updated.name} (${updated.id})${updated.watch.persistent ? " [persistent]" : " [auto-disarm]"}${updated.watch.notes ? ` — ${updated.watch.notes}` : ""}.`
+                : `Stopped watching ${updated.name} (${updated.id}).`,
+            );
           }
         }
       } catch (cause) {

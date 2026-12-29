@@ -76,7 +76,7 @@ export function systemIssueTarget<T extends TargetCandidate>(
 /** Who filed a system issue report, as far as could be found out. */
 export interface SystemIssueCaller {
   threadId: string;
-  role: "sage" | "acolyte" | "envoy" | "lane" | "specialist" | "thread";
+  role: "sage" | "acolyte" | "envoy" | "lane" | "specialist" | "thread" | "watcher";
   sageName?: string | null;
   envoy?: string | null;
   lane?: string | null;
@@ -84,6 +84,12 @@ export interface SystemIssueCaller {
   title?: string | null;
   project?: string | null;
   provider?: string | null;
+  /** When filed by the automated watcher: which sage/acolyte owns the watched thread. */
+  watchedOwner?: {
+    sageId: string;
+    sageName: string;
+    isAcolyte: boolean;
+  } | null;
 }
 
 const quoted = (value: string) => `"${value.replace(/\s+/g, " ").trim()}"`;
@@ -107,7 +113,16 @@ export function formatSystemIssue(
     .filter(Boolean)
     .join(" of ");
   const from = [`From: @thread:${caller.threadId}`];
-  if (caller.role === "specialist") {
+  if (caller.role === "watcher") {
+    const owner = caller.watchedOwner
+      ? ` for ${caller.watchedOwner.isAcolyte ? "acolyte" : "sage"} ${quoted(caller.watchedOwner.sageName)} (${caller.watchedOwner.sageId})`
+      : "";
+    from.push(
+      caller.specialist
+        ? `watcher on specialist ${quoted(caller.specialist)}${owner}`
+        : `watcher${owner}`,
+    );
+  } else if (caller.role === "specialist") {
     from.push(
       `specialist ${caller.specialist ? quoted(caller.specialist) : "(unknown)"}${scope ? ` for ${scope}` : ""}`,
     );
@@ -153,4 +168,33 @@ export function parseSystemIssueWorkLine(text: string): ParsedSystemIssue | null
   const detailsLines = hasMeta ? rest : [second, ...rest];
   const details = detailsLines.join("\n").trim() || null;
   return { kind, summary, threadId, meta, details };
+}
+
+// Keep the persisted line intact. Unknown fields remain available in details.
+export function systemIssueSource({ meta, threadId }: ParsedSystemIssue) {
+  const fields: Record<string, string> = {};
+  const extra: string[] = [];
+  const [head, ...parts] = meta?.split(" · ") ?? [];
+  if (head !== `From: @thread:${threadId}`) {
+    if (meta) extra.push(meta);
+  } else {
+    for (const part of parts) {
+      const field = /^(system|thread|project) "(.+)"$|^(provider) (.+)$/u.exec(part);
+      if (field) {
+        const key = field[1] ?? field[3];
+        if (!fields[key]) {
+          fields[key] = field[2] ?? field[4];
+          continue;
+        }
+      } else if (!fields.reporter && /^(watcher|specialist|sage|acolyte|lane|Envoy)\b/u.test(part)) {
+        const owner = /^watcher.*" \(([^()]+)\)$/u.exec(part);
+        if (owner) fields.owner = owner[1];
+        const label = owner ? part.slice(0, -owner[1].length - 3) : part;
+        fields.reporter = label[0].toUpperCase() + label.slice(1);
+        continue;
+      }
+      extra.push(part);
+    }
+  }
+  return { fields, extra };
 }

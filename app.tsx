@@ -64,6 +64,8 @@ import { EndFollower } from "./scroll-follow";
 import { PANEL_PATH, toSage } from "./navigation";
 import { SageHeaderTitle } from "./sage-switcher";
 import { SageOptionsMenu } from "./sage-options-menu";
+import { SageWatchPopover } from "./sage-watch-popover";
+import { SystemIssueCard } from "./system-issue-card";
 import { parseSystemIssueWorkLine } from "./system-issue";
 import { SpecialistsLine } from "./specialists-line";
 
@@ -552,29 +554,11 @@ function WorkLine({ text }: { text: string }) {
   const issue = parseSystemIssueWorkLine(text);
   if (issue) {
     return (
-      <div className="flex flex-col gap-1 self-start rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-xs">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-700 dark:text-amber-300">
-            {issue.kind}
-          </span>
-          <span className="font-medium text-foreground">{issue.summary}</span>
-          <button
-            type="button"
-            onClick={() => navigate.toThread(issue.threadId)}
-            className="text-muted-foreground underline decoration-dotted underline-offset-2 hover:text-foreground"
-          >
-            open thread
-          </button>
-        </div>
-        {issue.meta ? (
-          <div className="text-[11px] text-muted-foreground">{issue.meta}</div>
-        ) : null}
-        {issue.details ? (
-          <div className="whitespace-pre-wrap text-foreground/90">
-            {issue.details}
-          </div>
-        ) : null}
-      </div>
+      <SystemIssueCard
+        issue={issue}
+        openThread={(id) => navigate.toThread(id)}
+        Markdown={ChatMarkdown}
+      />
     );
   }
   const match = /^\[([^\]]+)\] (report|failed) \(thread (\S+)\)/u.exec(text);
@@ -1412,6 +1396,7 @@ function SageChat({ sageId }: { sageId: string }) {
   const [editing, setEditing] = useState(false);
   const [branching, setBranching] = useState(false);
   const [askingClose, setAskingClose] = useState(false);
+  const [watchOpen, setWatchOpen] = useState(false);
   const chatArea = useRef<HTMLDivElement>(null);
   const sage = sages?.find((candidate) => candidate.id === sageId);
   const parent =
@@ -1683,6 +1668,13 @@ function SageChat({ sageId }: { sageId: string }) {
             Stop
           </Button>
         ) : null}
+        {sage.envoyId != null ? null : (
+          <SageWatchPopover
+            sage={sage}
+            open={watchOpen}
+            onOpenChange={setWatchOpen}
+          />
+        )}
         <SageHeaderExtensionSlot
           sageId={sage.id}
           sageName={sage.name}
@@ -1695,6 +1687,12 @@ function SageChat({ sageId }: { sageId: string }) {
             sageId={sage.id}
             isAcolyte={isAcolyte}
             canClose={isAcolyte && sage.archivedAt === null && !sage.closing}
+            watching={Boolean(sage.watch?.active)}
+            onWatch={
+              sage.archivedAt === null
+                ? () => setWatchOpen(true)
+                : undefined
+            }
             onNewAcolyte={() => setBranching((current) => !current)}
             onCloseAcolyte={() => setAskingClose((current) => !current)}
             onEdit={() => setEditing((current) => !current)}

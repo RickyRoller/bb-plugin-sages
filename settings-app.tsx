@@ -77,6 +77,8 @@ function SagesSettings() {
   if (preferences === null)
     return <p className="text-sm text-muted-foreground">{error ?? "Loading…"}</p>;
   const summaryModel = (preferences.summaryModel as PickerValue | null) ?? fallback;
+  const watcherModel =
+    (preferences.watcherModel as PickerValue | null) ?? summaryModel;
   const envoyModel = (preferences.envoyModel as PickerValue | null) ?? fallback;
   const laneModel = (preferences.laneModel as PickerValue | null) ?? fallback;
   const handoff = preferences.readyHandoffSpecialist;
@@ -118,6 +120,36 @@ function SagesSettings() {
               onClick={() => void save({ summaryModel: null })}
             >
               Use each sage's model
+            </Button>
+          ) : null}
+        </div>
+      </div>
+      <div className="space-y-2">
+        <p className="text-sm font-medium">Watcher model</p>
+        <p className="text-xs text-muted-foreground">
+          Evaluates watched sages and their specialists to catch off-the-rails
+          work and alert the project's Systems Auditor. A cheap, fast model is
+          enough.{" "}
+          {preferences.watcherModel === null
+            ? "Using the summary model until you pick one."
+            : ""}
+        </p>
+        <div className="flex items-center gap-2">
+          {watcherModel ? (
+            <ProviderModelPicker
+              value={watcherModel}
+              onChange={(value) => void save({ watcherModel: value })}
+            />
+          ) : (
+            <span className="text-sm text-muted-foreground">Summary model</span>
+          )}
+          {preferences.watcherModel !== null ? (
+            <Button
+              variant="ghost"
+              className="h-8 text-xs"
+              onClick={() => void save({ watcherModel: null })}
+            >
+              Use summary model
             </Button>
           ) : null}
         </div>

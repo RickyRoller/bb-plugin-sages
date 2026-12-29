@@ -16,7 +16,7 @@ function OptionItem({
   destructive = false,
   onSelect,
 }: {
-  icon: "GitBranch" | "Archive" | "Edit" | "Trash2";
+  icon: "GitBranch" | "Archive" | "Edit" | "Trash2" | "Eye";
   label: string;
   destructive?: boolean;
   onSelect: () => void;
@@ -45,6 +45,8 @@ export function SageOptionsMenu({
   sageId,
   isAcolyte,
   canClose,
+  watching = false,
+  onWatch,
   onNewAcolyte,
   onCloseAcolyte,
   onEdit,
@@ -53,6 +55,8 @@ export function SageOptionsMenu({
   sageId: string;
   isAcolyte: boolean;
   canClose: boolean;
+  watching?: boolean;
+  onWatch?: () => void;
   onNewAcolyte: () => void;
   onCloseAcolyte: () => void;
   onEdit: () => void;
@@ -93,6 +97,13 @@ export function SageOptionsMenu({
           collisionPadding={8}
           className={CONTENT_CLASS}
         >
+          {onWatch ? (
+            <OptionItem
+              icon="Eye"
+              label={watching ? "Watcher settings" : "Watch"}
+              onSelect={() => choose(onWatch)}
+            />
+          ) : null}
           {isAcolyte && canClose ? (
             <OptionItem
               icon="Archive"
