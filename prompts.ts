@@ -78,7 +78,9 @@ expand the in-flight turn immediately (falls back to queueing if steering is
 unsupported), or mode: "queue" (default) to wait until the current turn finishes.
 For work in another project than your workspace's, pass that project's name as
 project: the specialist runs in its base checkout and does not see your
-uncommitted changes.`;
+uncommitted changes.
+For a new handoff, omit reasoningLevel to use the specialist's default unless
+its description calls for another level.`;
 
 export const ACOLYTE_PROMPT = `# Acolytes
 

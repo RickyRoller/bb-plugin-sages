@@ -458,3 +458,61 @@ test("an Envoy's lane follow-up forwards mode and reports steered delivery", asy
     await s.harness.lifecycle.dispose();
   }
 });
+
+test("sage_handoff forwards reasoningLevel as override for new threads and rejects it on follow-ups", async () => {
+  const s = await setup({ envoy: true });
+  try {
+    // Omitting reasoningLevel omits override.
+    const plain = await s.handoff({ specialist: "game-developer", task: "Default reasoning" });
+    assert.equal(plain.isError, false);
+    assert.equal("override" in s.handoffs[0]!, false);
+
+    // Direct sage handoff forwards override: { reasoningLevel }.
+    const direct = await s.handoff({
+      specialist: "game-developer",
+      task: "Hard refactor",
+      reasoningLevel: "xhigh",
+    });
+    assert.equal(direct.isError, false);
+    assert.deepEqual(s.handoffs[1]!.override, { reasoningLevel: "xhigh" });
+
+    // Envoy laneHandoff forwards override: { reasoningLevel }.
+    const lane = await s.handoff(
+      {
+        specialist: "device-validator",
+        task: "Deep UI check",
+        lane: "UI",
+        reasoningLevel: "persistent",
+      },
+      "turn-e",
+    );
+    assert.equal(lane.isError, false);
+    assert.deepEqual(s.handoffs[2]!.override, { reasoningLevel: "persistent" });
+
+    // Reject reasoningLevel with thread (direct and lane).
+    const badDirect = await s.handoff({
+      specialist: "game-developer",
+      task: "Follow up",
+      thread: "worker-1",
+      reasoningLevel: "xhigh",
+    });
+    assert.equal(badDirect.isError, true);
+    assert.match(badDirect.text, /reasoningLevel.*new handoff thread/i);
+
+    const badLane = await s.handoff(
+      {
+        specialist: "device-validator",
+        task: "Follow up",
+        lane: "UI",
+        thread: "worker-9",
+        reasoningLevel: "xhigh",
+      },
+      "turn-e",
+    );
+    assert.equal(badLane.isError, true);
+    assert.match(badLane.text, /reasoningLevel.*new handoff thread/i);
+    assert.equal(s.handoffs.length, 3);
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});

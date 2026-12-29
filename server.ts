@@ -67,8 +67,10 @@ import {
 import {
   WATCH_DESCRIPTION,
   WATCH_INSTRUCTIONS,
+  WATCH_NOTES_MAX_CHARS,
   WATCH_TOOL,
   WATCHER_SYSTEM_PROMPT,
+  ackWatchedThread,
   buildWatcherPrompt,
   createThreadWatchState,
   ingestThreadEvents,
@@ -291,7 +293,7 @@ export const rpcContract = defineRpcContract({
       id: z.string(),
       active: z.boolean(),
       persistent: z.boolean().optional(),
-      notes: z.string().trim().max(500).optional(),
+      notes: z.string().trim().max(WATCH_NOTES_MAX_CHARS).optional(),
     }),
     output: sageSchema,
   },
@@ -652,11 +654,12 @@ export default async function plugin(bb: BbPluginApi) {
   const userTurnThreads = new Set<string>();
 
   // bb.agents.configure is synchronous, so sages are served from memory and
-  // written through to storage.
-  let sages = z
-    .array(sageSchema)
-    .catch([])
-    .parse(await bb.storage.kv.get("sages"));
+  // written through to storage. Parse per element so one invalid record can
+  // never wipe the rest of the list or be silently dropped on write.
+  const stored = parseStoredSages(await bb.storage.kv.get("sages"), bb.log);
+  let sages = stored.sages;
+  const skippedStoredSages = stored.skippedRaw;
+  const corruptedStoredSages = stored.corruptedRoot;
 
   // Compactions land in bursts; one refetch signal per burst is enough.
   let publishTimer: NodeJS.Timeout | null = null;
@@ -683,11 +686,21 @@ export default async function plugin(bb: BbPluginApi) {
       ),
     );
   async function writeSages(next: Sage[]): Promise<void> {
+    if (corruptedStoredSages) {
+      throw new Error(
+        "Refusing to overwrite corrupted sages KV store; inspect plugin_kv before modifying sages.",
+      );
+    }
+    const validated = z.array(sageSchema).parse(next);
     const shown = sidebarView(sages);
-    await bb.storage.kv.set("sages", next);
-    sages = next;
+    const toPersist: unknown[] =
+      skippedStoredSages.length > 0
+        ? [...validated, ...skippedStoredSages]
+        : validated;
+    await bb.storage.kv.set("sages", toPersist);
+    sages = validated;
     publish();
-    if (sidebarView(next) !== shown) nudgeSidebar(bb);
+    if (sidebarView(validated) !== shown) nudgeSidebar(bb);
   }
   function findSage(id: string): Sage {
     const sage = sages.find((candidate) => candidate.id === id);
@@ -1937,6 +1950,35 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  function ackWatchThreadForSage(
+    sageId: string,
+    threadId: string,
+    note?: string,
+  ): { sage: Sage; threadId: string; note: string } {
+    const sage = findSage(sageId);
+    if (!sage.watch?.active) {
+      throw new Error(`Sage "${sage.name}" (${sage.id}) is not currently being watched`);
+    }
+    let state = watchStates.get(threadId);
+    if (!state || state.sageId !== sage.id) {
+      const worker = workers.get(threadId);
+      const isDirect = sage.threadId === threadId;
+      state = createThreadWatchState({
+        threadId,
+        sageId: sage.id,
+        role: isDirect
+          ? sage.parentId === null
+            ? "sage"
+            : "acolyte"
+          : "specialist",
+        specialistName: worker?.specialist ?? null,
+      });
+      watchStates.set(threadId, state);
+    }
+    ackWatchedThread(state, note);
+    return { sage, threadId, note: note?.trim() ?? "" };
+  }
+
   async function setSageWatch(
     id: string,
     opts: {
@@ -1970,10 +2012,17 @@ export default async function plugin(bb: BbPluginApi) {
       );
     }
     const prev = sage.watch;
+    const normalizedNotes =
+      opts.notes !== undefined ? opts.notes.trim() : (prev?.notes ?? "");
+    if (normalizedNotes.length > WATCH_NOTES_MAX_CHARS) {
+      throw new Error(
+        `Watch notes must be at most ${WATCH_NOTES_MAX_CHARS} characters (got ${normalizedNotes.length})`,
+      );
+    }
     const nextWatch: SageWatch = {
       active: true,
       persistent: opts.persistent ?? prev?.persistent ?? false,
-      notes: opts.notes ?? prev?.notes ?? "",
+      notes: normalizedNotes,
       armedAt: prev?.active ? prev.armedAt : new Date().toISOString(),
       armedBy: prev?.active ? prev.armedBy : opts.armedBy,
       lastCheckedAt: prev?.active ? prev.lastCheckedAt : null,
@@ -2545,6 +2594,7 @@ export default async function plugin(bb: BbPluginApi) {
     which: string,
     thread: string | undefined,
     mode: FollowUpMode | undefined,
+    reasoningLevel: string | undefined,
   ): Promise<string> {
     const envoy = envoys.get(envoyId);
     if (envoy === null) throw new Error("This Envoy no longer exists");
@@ -2557,16 +2607,17 @@ export default async function plugin(bb: BbPluginApi) {
     const { threadId: workerId, delivery } = await bb.sdk.plugins.callRpc({
       pluginId: "specialists",
       method: "specialists_handoff",
-      input: {
+      input: buildSpecialistsHandoffInput({
         specialist,
         task,
         projectId: lane.projectId,
         environmentId: lane.environmentId,
         parentThreadId: lane.threadId,
         requestedBy: `The Envoy "${envoy.name}", for its lane "${lane.name}"`,
-        ...(thread === undefined ? {} : { thread }),
-        ...(mode === undefined ? {} : { mode }),
-      },
+        thread,
+        mode,
+        reasoningLevel,
+      }),
       outputSchema: z.object({
         threadId: z.string(),
         delivery: followUpDeliverySchema.optional(),
@@ -2653,21 +2704,34 @@ export default async function plugin(bb: BbPluginApi) {
         .describe(
           "A project id or name (case-insensitive) to run the specialist in, in that project's base checkout, when the work is in another project than your workspace's. An Envoy's chat without a lane defaults to the Envoy's project. Cannot be combined with lane or thread.",
         ),
+      reasoningLevel: z
+        .string()
+        .trim()
+        .min(1)
+        .max(64)
+        .optional()
+        .describe(
+          "Optional per-handoff reasoning level override for a new thread; omit to use the specialist's default unless its description calls for another level.",
+        ),
     }),
-    execute: ({ specialist, task, lane, thread, mode, project }, { threadId }) =>
+    execute: (
+      { specialist, task, lane, thread, mode, project, reasoningLevel },
+      { threadId },
+    ) =>
       toolResult(async () => {
         const sage = await sageOfTurn(threadId);
         const sageId = sage.id;
-        if (project !== undefined && (lane !== undefined || thread !== undefined))
-          throw new Error(
-            "A lane or follow-up thread already has its workspace: omit project, or omit lane and thread to start a new handoff in that project.",
-          );
-        if (mode !== undefined && thread === undefined)
-          throw new Error(
-            "Follow-up `mode` only applies when `thread` is provided. Omit `mode` to start a new handoff.",
-          );
+        validateSageHandoffOptions({ project, lane, thread, mode, reasoningLevel });
         if (sage.envoyId !== null && lane !== undefined)
-          return laneHandoff(sage.envoyId, specialist, task, lane, thread, mode);
+          return laneHandoff(
+            sage.envoyId,
+            specialist,
+            task,
+            lane,
+            thread,
+            mode,
+            reasoningLevel,
+          );
         if (thread !== undefined) {
           const owner =
             workers.get(thread)?.sageId ??
@@ -2698,7 +2762,7 @@ export default async function plugin(bb: BbPluginApi) {
         const { threadId: workerId, delivery } = await bb.sdk.plugins.callRpc({
           pluginId: "specialists",
           method: "specialists_handoff",
-          input: {
+          input: buildSpecialistsHandoffInput({
             specialist,
             task,
             projectId,
@@ -2707,9 +2771,10 @@ export default async function plugin(bb: BbPluginApi) {
               sage.envoyId === null
                 ? `The sage "${sage.name}" (a long-running chat agent)`
                 : `The Envoy "${sage.name}"`,
-            ...(thread === undefined ? {} : { thread }),
-            ...(mode === undefined ? {} : { mode }),
-          },
+            thread,
+            mode,
+            reasoningLevel,
+          }),
           outputSchema: z.object({
             threadId: z.string(),
             delivery: followUpDeliverySchema.optional(),
@@ -3312,7 +3377,7 @@ export default async function plugin(bb: BbPluginApi) {
     "  bb sages edit <sage-id> [--name <text>] [--topic <text>] [--instructions <text> | --instructions-file <path>] [--envoy-instructions <text> | --envoy-instructions-file <path>] [--project <project-id|none>] [--json]",
     "  bb sages send <sage-id> (<message> | --message-file <path>) [--json]",
     "  bb sages lead <sage-id> <lead-sage-id|none> [--json]",
-    "  bb sages watch <sage-id> [--notes <text>] [--persistent] [--off] [--json]",
+    "  bb sages watch <sage-id> [--notes <text>] [--persistent] [--off] [--ack-thread <thread-id> [--note <text>]] [--json]",
     "  bb sages remove <sage-id> [--json]",
     ...ENVOY_USAGE.split("\n").slice(1),
   ].join("\n");
@@ -3382,9 +3447,9 @@ export default async function plugin(bb: BbPluginApi) {
       {
         name: "watch",
         summary:
-          "Arm or disarm the opt-in trajectory watcher on a sage or acolyte",
+          "Arm, disarm, or acknowledge a thread on the opt-in trajectory watcher",
         usage:
-          "bb sages watch <sage-id> [--notes <text>] [--persistent] [--off] [--json]",
+          "bb sages watch <sage-id> [--notes <text>] [--persistent] [--off] [--ack-thread <thread-id> [--note <text>]] [--json]",
       },
     ],
     async run(argv, ctx) {
@@ -3405,6 +3470,8 @@ export default async function plugin(bb: BbPluginApi) {
           arg === "--lead" ||
           arg === "--name" ||
           arg === "--notes" ||
+          arg === "--note" ||
+          arg === "--ack-thread" ||
           arg === "--instructions-file" ||
           arg === "--envoy-instructions" ||
           arg === "--envoy-instructions-file" ||
@@ -3694,6 +3761,22 @@ export default async function plugin(bb: BbPluginApi) {
           case "watch": {
             const [id] = rest;
             if (!id || rest.length !== 1) break;
+            if (flags["ack-thread"]) {
+              const acked = ackWatchThreadForSage(
+                id,
+                flags["ack-thread"],
+                flags.note ?? flags.notes,
+              );
+              return reply(
+                {
+                  acknowledged: true,
+                  sageId: acked.sage.id,
+                  threadId: acked.threadId,
+                  note: acked.note,
+                },
+                `Acknowledged watcher state for ${acked.threadId} on ${acked.sage.name} (${acked.sage.id})${acked.note ? ` — ${acked.note}` : ""}.`,
+              );
+            }
             const active = !boolFlags.has("off");
             const updated = await setSageWatch(id, {
               active,
@@ -3772,4 +3855,134 @@ export function hasEnvironmentDirectorySwitchInLatestTurn(
       (environmentId === null || environmentId === nextEnvironmentId)
     );
   });
+}
+
+export interface ParsedStoredSages {
+  sages: Sage[];
+  /** Raw entries that failed validation even after repair, preserved on writes so they are never silently dropped. */
+  skippedRaw: unknown[];
+  /** True when KV contained a non-null, non-array value (refuse writes rather than clobbering it). */
+  corruptedRoot: boolean;
+}
+
+export function parseStoredSages(
+  raw: unknown,
+  log?: { warn(message: string): void; error(message: string): void },
+): ParsedStoredSages {
+  if (raw === undefined || raw === null) {
+    return { sages: [], skippedRaw: [], corruptedRoot: false };
+  }
+  if (!Array.isArray(raw)) {
+    log?.error(
+      `stored sages KV value is not an array (${typeof raw}); refusing to overwrite stored data`,
+    );
+    return { sages: [], skippedRaw: [], corruptedRoot: true };
+  }
+  const sages: Sage[] = [];
+  const skippedRaw: unknown[] = [];
+  for (let index = 0; index < raw.length; index += 1) {
+    const entry = raw[index];
+    const parsed = sageSchema.safeParse(entry);
+    if (parsed.success) {
+      sages.push(parsed.data);
+      continue;
+    }
+    // Attempt safe repair for oversized watch.notes before skipping an entry.
+    if (entry && typeof entry === "object") {
+      const rec = entry as Record<string, unknown>;
+      const watch = rec.watch;
+      if (
+        watch &&
+        typeof watch === "object" &&
+        typeof (watch as Record<string, unknown>).notes === "string" &&
+        ((watch as Record<string, unknown>).notes as string).length >
+          WATCH_NOTES_MAX_CHARS
+      ) {
+        const repaired = {
+          ...rec,
+          watch: {
+            ...(watch as Record<string, unknown>),
+            notes: ((watch as Record<string, unknown>).notes as string).slice(
+              0,
+              WATCH_NOTES_MAX_CHARS,
+            ),
+          },
+        };
+        const reparsed = sageSchema.safeParse(repaired);
+        if (reparsed.success) {
+          log?.warn(
+            `repaired stored sage ${reparsed.data.id} (index ${index}) with oversized watch.notes`,
+          );
+          sages.push(reparsed.data);
+          continue;
+        }
+      }
+    }
+    const id =
+      entry &&
+      typeof entry === "object" &&
+      typeof (entry as { id?: unknown }).id === "string"
+        ? (entry as { id: string }).id
+        : "unknown";
+    log?.error(
+      `preserving invalid stored sage record ${id} (index ${index}): ${parsed.error.message}`,
+    );
+    skippedRaw.push(entry);
+  }
+  return { sages, skippedRaw, corruptedRoot: false };
+}
+
+export function validateSageHandoffOptions(options: {
+  project?: string;
+  lane?: string;
+  thread?: string;
+  mode?: string;
+  reasoningLevel?: string;
+}): void {
+  if (
+    options.project !== undefined &&
+    (options.lane !== undefined || options.thread !== undefined)
+  ) {
+    throw new Error(
+      "A lane or follow-up thread already has its workspace: omit project, or omit lane and thread to start a new handoff in that project.",
+    );
+  }
+  if (options.mode !== undefined && options.thread === undefined) {
+    throw new Error(
+      "Follow-up `mode` only applies when `thread` is provided. Omit `mode` to start a new handoff.",
+    );
+  }
+  if (options.reasoningLevel !== undefined && options.thread !== undefined) {
+    throw new Error(
+      "`reasoningLevel` only applies to a new handoff thread and cannot be combined with `thread`. Omit `reasoningLevel` for follow-ups.",
+    );
+  }
+}
+
+export function buildSpecialistsHandoffInput(args: {
+  specialist: string;
+  task: string;
+  projectId: string;
+  environmentId: string | null;
+  requestedBy: string;
+  parentThreadId?: string;
+  thread?: string;
+  mode?: "steer" | "queue";
+  reasoningLevel?: string;
+}) {
+  return {
+    specialist: args.specialist,
+    task: args.task,
+    projectId: args.projectId,
+    environmentId: args.environmentId,
+    requestedBy: args.requestedBy,
+    ...(args.parentThreadId === undefined
+      ? {}
+      : { parentThreadId: args.parentThreadId }),
+    ...(args.thread === undefined ? {} : { thread: args.thread }),
+    ...(args.mode === undefined ? {} : { mode: args.mode }),
+    ...(args.reasoningLevel === undefined
+      ? {}
+      : { override: { reasoningLevel: args.reasoningLevel } }),
+  };
 }

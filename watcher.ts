@@ -6,6 +6,7 @@ import { z } from "zod";
 import { SYSTEM_ISSUE_KINDS, type SystemIssueInput } from "./system-issue";
 
 export const WATCH_TOOL = "sage_watch";
+export const WATCH_NOTES_MAX_CHARS = 2000;
 
 export const WATCH_DESCRIPTION =
   "Arm or disarm an automated watcher on yourself and any specialists you spawn for this task. Use this opt-in tool when starting a large, multi-step, or risky task where you or your specialists might drift, thrash, or build an expensive workaround instead of fixing the root cause. If the watcher spots off-the-rails work, it alerts the project's Systems Auditor.";
@@ -15,7 +16,7 @@ export const WATCH_INSTRUCTIONS = `sage_watch arms or disarms an automated backg
 export const sageWatchSchema = z.object({
   active: z.boolean(),
   persistent: z.boolean().default(false),
-  notes: z.string().max(500).default(""),
+  notes: z.string().max(WATCH_NOTES_MAX_CHARS).default(""),
   armedAt: z.string(),
   armedBy: z.enum(["user", "sage"]).default("user"),
   lastCheckedAt: z.string().nullable().default(null),
@@ -31,7 +32,7 @@ export const watchToolParameters = z.object({
   notes: z
     .string()
     .trim()
-    .max(500)
+    .max(WATCH_NOTES_MAX_CHARS)
     .optional()
     .describe(
       "Optional guardrails or intent for the watcher (e.g. 'Fix the root cause in the importer; flag if a specialist starts writing a custom workaround or rewriting unrelated systems')",
@@ -90,7 +91,7 @@ export const DEFAULT_WATCHER_THRESHOLDS: WatcherThresholds = {
   timeCheckSteps: 5,
   timeCheckIntervalMs: 180_000,
   flagCooldownMs: 300_000,
-  flagCooldownOverrideSteps: 20,
+  flagCooldownOverrideSteps: 50,
   maxDigestEntries: 50,
   maxDigestChars: 12_000,
 };
@@ -231,7 +232,7 @@ export function ingestThreadEvents(
           state.entries.push({
             seq: event.seq,
             kind: "user",
-            text: clamp(text, 300),
+            text: clamp(text, 800),
           });
         }
       }
@@ -271,6 +272,35 @@ export function ingestThreadEvents(
   while (chars > thresholds.maxDigestChars && state.entries.length > 8) {
     const dropped = state.entries.shift();
     if (dropped) chars -= dropped.text.length + 12;
+  }
+}
+
+/**
+ * Records a quiet acknowledgement / dismissal on a watched thread so the
+ * watcher respects an approved mitigation or dismissed false positive without
+ * disarming the watch. Resets the flag cooldown and step counter.
+ */
+export function ackWatchedThread(
+  state: ThreadWatchState,
+  note?: string,
+  now: number = Date.now(),
+  thresholds: WatcherThresholds = DEFAULT_WATCHER_THRESHOLDS,
+): void {
+  state.lastFlaggedAt = now;
+  state.stepsSinceCheck = 0;
+  const trimmed = note?.trim() ?? "";
+  if (!trimmed) return;
+  state.entries.push({
+    seq: state.cursorSeq,
+    kind: "user",
+    text: clamp(`[watcher ack] ${trimmed}`, 800),
+  });
+  state.flaggedSummaries.push(clamp(`[acked] ${trimmed}`, 200));
+  if (state.flaggedSummaries.length > 8) {
+    state.flaggedSummaries = state.flaggedSummaries.slice(-8);
+  }
+  if (state.entries.length > thresholds.maxDigestEntries) {
+    state.entries = state.entries.slice(-thresholds.maxDigestEntries);
   }
 }
 
@@ -326,7 +356,9 @@ Your job is to catch when a high-intelligence agent silently goes OFF THE RAILSâ
 Do NOT flag:
 - Normal iterative debugging, reading files, running builds/tests, or 1-2 routine errors being fixed.
 - Minor inefficiency that doesn't warrant interrupting the sage/acolyte.
-- Issues that were ALREADY flagged (listed under "Previously flagged").
+- Normal continuation of work after calling \`report_system_issue\` (that tool is asynchronous and explicitly instructs the agent not to wait and to continue its task).
+- Narrow mitigations, guards, or edits explicitly authorized by a \`[user]\` steering/triage message (e.g., \`[Pipeline Triage â€” Lane 2 APPROVED: ...]\`) or recorded as \`[watcher ack]\` / \`[acked]\`.
+- Issues that were ALREADY flagged or acknowledged (listed under "Previously flagged").
 
 Respond with ONLY a single JSON object (no markdown prose outside it):
 {

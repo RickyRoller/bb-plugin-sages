@@ -150,7 +150,7 @@ export function SageWatchPopover({
             </span>
             <textarea
               rows={3}
-              maxLength={500}
+              maxLength={2000}
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               placeholder="e.g. Fix the root cause; flag if a specialist starts building a custom workaround or rewriting unrelated systems."
