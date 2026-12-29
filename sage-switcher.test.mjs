@@ -357,7 +357,7 @@ test("SageOptionsMenu surfaces active watcher status and flag count in the menu"
   try {
     const trigger = slot.container.querySelector('button[aria-label="Sage options"]');
     assert.ok(trigger);
-    assert.ok(trigger.querySelector("[data-sage-options-watch-dot]"));
+    assert.equal(trigger.querySelector("[data-sage-options-watch-dot]"), null);
 
     await act(async () => {
       fireEvent.click(trigger);

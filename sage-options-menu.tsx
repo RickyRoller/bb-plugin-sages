@@ -88,22 +88,10 @@ export function SageOptionsMenu({
         <Button
           variant="ghost"
           size="icon"
-          className="relative size-7 shrink-0"
+          className="size-7 shrink-0"
           aria-label={isAcolyte ? "Acolyte options" : "Sage options"}
         >
           <Icon name="MoreHorizontal" className="size-4" />
-          {watching ? (
-            <span
-              aria-hidden="true"
-              data-sage-options-watch-dot=""
-              className="absolute right-1 top-1 size-1.5 rounded-full sm:hidden"
-              style={{
-                backgroundColor: sageColor.solid(
-                  watchFlagsCount > 0 ? "warning" : "success",
-                ),
-              }}
-            />
-          ) : null}
         </Button>
       </Popover.Trigger>
       <Popover.Portal>
