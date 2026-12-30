@@ -159,6 +159,16 @@ function ChatRuns({
                 >
                   {run.model ?? "default model"}
                 </span>
+                {run.chain ? (
+                  <span
+                    data-specialist-chain=""
+                    className="w-full truncate pl-3 text-[11px] text-muted-foreground/85"
+                  >
+                    {run.chain.remaining.length > 0
+                      ? `step ${run.chain.step}/${run.chain.total} · next: ${run.chain.remaining.join(" → ")}`
+                      : `step ${run.chain.step}/${run.chain.total}`}
+                  </span>
+                ) : null}
               </button>
             </li>
           );

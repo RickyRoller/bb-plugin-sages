@@ -163,6 +163,13 @@ const specialistRunSchema = z.object({
   status: z.enum(["running", "done", "failed"]),
   startedAt: z.number(),
   endedAt: z.number().nullable(),
+  chain: z
+    .object({
+      step: z.number().int().min(1),
+      total: z.number().int().min(2),
+      remaining: z.array(z.string()),
+    })
+    .optional(),
 });
 export type SpecialistRun = z.infer<typeof specialistRunSchema>;
 const listedSageSchema = sageSchema.extend({
@@ -1584,6 +1591,8 @@ export default async function plugin(bb: BbPluginApi) {
     model?: string | null;
     /** Follow-ups sent while it ran, which may run after it goes idle. */
     queued?: number;
+    /** Optional follow-up specialist chain to run automatically once this step completes. */
+    chain?: WorkerChain;
   }
   const workers = new Map(
     Object.entries(
@@ -1595,8 +1604,16 @@ export default async function plugin(bb: BbPluginApi) {
   /** Specialists that just finished, shown a little longer, by thread id. */
   const finished = new Map<string, SpecialistRun & { sageId: string }>();
   const LINGER_MS = 30_000;
+  /** Sages currently spawning the next step of a specialist chain. */
+  const advancingChains = new Map<string, number>();
+  function adjustAdvancingChains(sageId: string, delta: 1 | -1) {
+    const next = (advancingChains.get(sageId) ?? 0) + delta;
+    if (next <= 0) advancingChains.delete(sageId);
+    else advancingChains.set(sageId, next);
+  }
   /** True while this sage has at least one specialist handoff still running. */
   function hasRunningSpecialists(sageId: string): boolean {
+    if ((advancingChains.get(sageId) ?? 0) > 0) return true;
     for (const worker of workers.values()) {
       if (worker.sageId === sageId && worker.startedAt != null) return true;
     }
@@ -1615,6 +1632,15 @@ export default async function plugin(bb: BbPluginApi) {
         status: "running" as const,
         startedAt: worker.startedAt!,
         endedAt: null,
+        ...(worker.chain === undefined
+          ? {}
+          : {
+              chain: {
+                step: worker.chain.step,
+                total: worker.chain.total,
+                remaining: worker.chain.remaining.map((each) => each.specialist),
+              },
+            }),
       }));
     const ended = [...finished.values()]
       .filter((run) => run.sageId === sageId)
@@ -1765,8 +1791,8 @@ export default async function plugin(bb: BbPluginApi) {
   }
   function workerDone(
     threadId: string,
-    outcome: string,
-    report: (name: string) => Promise<string>,
+    outcome: "finished" | "failed",
+    getOutput: () => Promise<string>,
   ) {
     const worker = workers.get(threadId);
     if (worker === undefined) return;
@@ -1791,6 +1817,15 @@ export default async function plugin(bb: BbPluginApi) {
         status: outcome === "failed" ? "failed" : "done",
         startedAt: worker.startedAt,
         endedAt: Date.now(),
+        ...(worker.chain === undefined
+          ? {}
+          : {
+              chain: {
+                step: worker.chain.step,
+                total: worker.chain.total,
+                remaining: worker.chain.remaining.map((each) => each.specialist),
+              },
+            }),
       });
       publish();
       nudgeSidebar(bb);
@@ -1806,14 +1841,155 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (sage === undefined) return;
     const sageId = sage.id;
+    const chain = queued === 0 ? worker.chain : undefined;
+    // Intermediate chain step succeeded: spawn the next specialist directly
+    // without waking the sage.
+    if (
+      outcome !== "failed" &&
+      chain !== undefined &&
+      chain.remaining.length > 0
+    ) {
+      const [nextStep, ...rest] = chain.remaining;
+      const completedSteps: CompletedChainStep[] = [
+        ...chain.completed,
+        { specialist: worker.specialist, threadId, step: chain.step },
+      ];
+      adjustAdvancingChains(worker.sageId, 1);
+      void (async () => {
+        let output = "";
+        try {
+          output = await getOutput();
+          const [known, target] = await Promise.all([
+            listSpecialists(),
+            nextStep!.project === undefined
+              ? null
+              : resolveProject(nextStep!.project),
+          ]);
+          const nextProjectId = target?.id ?? chain.projectId;
+          const nextEnvironmentId =
+            target !== null ? null : chain.environmentId;
+          const nextTask = formatChainStepTask({
+            step: chain.step + 1,
+            total: chain.total,
+            task: nextStep!.task,
+            previousSpecialist: worker.specialist,
+            previousThreadId: threadId,
+            previousReport: output,
+            priorSteps: chain.completed,
+          });
+          const { threadId: nextWorkerId } = await bb.sdk.plugins.callRpc({
+            pluginId: "specialists",
+            method: "specialists_handoff",
+            input: buildSpecialistsHandoffInput({
+              specialist: nextStep!.specialist,
+              task: nextTask,
+              projectId: nextProjectId,
+              environmentId: nextEnvironmentId,
+              requestedBy: chain.requestedBy,
+              reasoningLevel: nextStep!.reasoningLevel,
+            }),
+            outputSchema: z.object({
+              threadId: z.string(),
+              delivery: followUpDeliverySchema.optional(),
+            }),
+          });
+          const listed = known?.find(
+            (each) =>
+              each.name.toLowerCase() === nextStep!.specialist.toLowerCase() &&
+              (each.projectId === null || each.projectId === nextProjectId),
+          );
+          workers.set(nextWorkerId, {
+            sageId: worker.sageId,
+            specialist: nextStep!.specialist,
+            startedAt: Date.now(),
+            model: listed === undefined ? null : modelLabel(listed),
+            queued: 0,
+            chain: {
+              step: chain.step + 1,
+              total: chain.total,
+              remaining: rest,
+              completed: completedSteps,
+              projectId: nextProjectId,
+              environmentId: nextEnvironmentId,
+              requestedBy: chain.requestedBy,
+            },
+          });
+          finished.delete(nextWorkerId);
+          await saveWorkers();
+          await bb.storage.kv.set(`handoff:${nextWorkerId}`, worker.sageId);
+          adjustAdvancingChains(worker.sageId, -1);
+          publish();
+          nudgeSidebar(bb);
+        } catch (cause) {
+          adjustAdvancingChains(worker.sageId, -1);
+          publish();
+          nudgeSidebar(bb);
+          const failureText = formatChainAdvanceErrorReport({
+            failedStep: chain.step + 1,
+            total: chain.total,
+            nextSpecialist: nextStep!.specialist,
+            error: errorText(cause),
+            previousSpecialist: worker.specialist,
+            previousThreadId: threadId,
+            previousOutput: output,
+            completed: completedSteps,
+            skipped: rest.map((each) => each.specialist),
+          });
+          await serial(sageId, async () => {
+            try {
+              await deliver(
+                sageId,
+                threadId,
+                `${nextStep!.specialist} failed to start (chain step ${chain.step + 1}/${chain.total})`,
+                failureText,
+              );
+            } catch (deliverCause) {
+              chatOf(sageId).append("work", failureText);
+              throw deliverCause;
+            } finally {
+              await maybeAutoDisarmWatch(sageId).catch(() => {});
+            }
+          });
+        }
+      })().catch((cause) =>
+        bb.log.warn(`could not advance specialist chain: ${errorText(cause)}`),
+      );
+      return;
+    }
     serial(sageId, async () => {
       const status =
         worker.round === undefined
           ? null
           : roundReply(worker.round.key, worker.round.acolyte);
-      const text =
-        (await report(worker.specialist)) +
-        (status === null ? "" : `\n\n${status}`);
+      const output = await getOutput();
+      let baseText: string;
+      if (chain !== undefined) {
+        baseText =
+          outcome === "failed"
+            ? formatChainFailureReport({
+                specialist: worker.specialist,
+                threadId,
+                error: output,
+                step: chain.step,
+                total: chain.total,
+                completed: chain.completed,
+                skipped: chain.remaining.map((each) => each.specialist),
+              })
+            : formatChainFinalReport({
+                specialist: worker.specialist,
+                threadId,
+                output,
+                step: chain.step,
+                total: chain.total,
+                completed: chain.completed,
+              });
+      } else {
+        baseText =
+          outcome === "failed"
+            ? `[${worker.specialist}] failed (thread ${threadId}): ${output}`
+            : `[${worker.specialist}] report (thread ${threadId}):\n${output}`;
+      }
+      const text = baseText + (status === null ? "" : `\n\n${status}`);
       try {
         await deliver(
           sageId,
@@ -1908,23 +2084,18 @@ export default async function plugin(bb: BbPluginApi) {
     if (!workers.has(thread.id)) return;
     void (async () => {
       if (await isContinuingEnvironmentSwitch(thread)) return;
-      workerDone(thread.id, "finished", async (name) => {
-        const text =
+      workerDone(thread.id, "finished", async () => {
+        return (
           lastAssistantText ??
-          JSON.stringify(await bb.sdk.threads.output({ threadId: thread.id }));
-        return `[${name}] report (thread ${thread.id}):\n${text}`;
+          JSON.stringify(await bb.sdk.threads.output({ threadId: thread.id }))
+        );
       });
     })().catch((cause) =>
       bb.log.warn(`could not handle worker idle: ${errorText(cause)}`),
     );
   });
   bb.events.on("thread.failed", ({ thread, error }) =>
-    workerDone(
-      thread.id,
-      "failed",
-      async (name) =>
-        `[${name}] failed (thread ${thread.id}): ${error ?? "no error given"}`,
-    ),
+    workerDone(thread.id, "failed", async () => error ?? "no error given"),
   );
 
   // --- Opt-in trajectory watcher ---
@@ -2713,15 +2884,30 @@ export default async function plugin(bb: BbPluginApi) {
         .describe(
           "Optional per-handoff reasoning level override for a new thread; omit to use the specialist's default unless its description calls for another level.",
         ),
+      then: z
+        .array(handoffChainStepSchema)
+        .min(1)
+        .max(MAX_CHAIN_STEPS)
+        .optional()
+        .describe(
+          "Optional sequence of follow-up specialists to run automatically in order once this step finishes (up to 10 subsequent steps). Each step receives the prior step's final report and thread id automatically; only the final step's report wakes this chat. If any step fails, the chain stops immediately and reports the failure here. Cannot be combined with `lane`.",
+        ),
     }),
     execute: (
-      { specialist, task, lane, thread, mode, project, reasoningLevel },
+      { specialist, task, lane, thread, mode, project, reasoningLevel, then },
       { threadId },
     ) =>
       toolResult(async () => {
         const sage = await sageOfTurn(threadId);
         const sageId = sage.id;
-        validateSageHandoffOptions({ project, lane, thread, mode, reasoningLevel });
+        validateSageHandoffOptions({
+          project,
+          lane,
+          thread,
+          mode,
+          reasoningLevel,
+          then,
+        });
         if (sage.envoyId !== null && lane !== undefined)
           return laneHandoff(
             sage.envoyId,
@@ -2740,9 +2926,17 @@ export default async function plugin(bb: BbPluginApi) {
             throw new Error(
               `Thread ${thread} is not a handoff from ${sage.name}. Omit \`thread\` to start a new one.`,
             );
+          if (then !== undefined && workers.get(thread)?.chain !== undefined) {
+            throw new Error(
+              `Thread ${thread} already has a pending specialist chain. Wait for it to finish or start a new handoff.`,
+            );
+          }
         }
-        const [turn, known, target] = await Promise.all([
+        const [turn, existingThread, known, target] = await Promise.all([
           bb.sdk.threads.get({ threadId }),
+          thread !== undefined && then !== undefined
+            ? bb.sdk.threads.get({ threadId: thread })
+            : null,
           listSpecialists(),
           project === undefined ? null : resolveProject(project),
         ]);
@@ -2753,9 +2947,21 @@ export default async function plugin(bb: BbPluginApi) {
           target === null && thread === undefined && sage.envoyId !== null
             ? envoys.get(sage.envoyId)
             : null;
-        const projectId = target?.id ?? envoy?.projectId ?? turn.projectId;
+        const projectId =
+          target?.id ??
+          existingThread?.projectId ??
+          envoy?.projectId ??
+          turn.projectId;
         const environmentId =
-          projectId === turn.projectId ? (turn.environmentId ?? null) : null;
+          existingThread !== null
+            ? (existingThread.environmentId ?? null)
+            : projectId === turn.projectId
+              ? (turn.environmentId ?? null)
+              : null;
+        const requestedBy =
+          sage.envoyId === null
+            ? `The sage "${sage.name}" (a long-running chat agent)`
+            : `The Envoy "${sage.name}"`;
         // No parent thread: bb would report the result to this turn's
         // thread, which a later message may have replaced. The report is
         // delivered to the sage's chat instead.
@@ -2767,10 +2973,7 @@ export default async function plugin(bb: BbPluginApi) {
             task,
             projectId,
             environmentId,
-            requestedBy:
-              sage.envoyId === null
-                ? `The sage "${sage.name}" (a long-running chat agent)`
-                : `The Envoy "${sage.name}"`,
+            requestedBy,
             thread,
             mode,
             reasoningLevel,
@@ -2794,6 +2997,18 @@ export default async function plugin(bb: BbPluginApi) {
             : delivery === "steered"
               ? (existing.queued ?? 0)
               : (existing.queued ?? 0) + 1;
+        const chain: WorkerChain | undefined =
+          then !== undefined
+            ? {
+                step: 1,
+                total: 1 + then.length,
+                remaining: then,
+                completed: [],
+                projectId,
+                environmentId,
+                requestedBy,
+              }
+            : existing?.chain;
         workers.set(workerId, {
           sageId,
           specialist,
@@ -2803,6 +3018,7 @@ export default async function plugin(bb: BbPluginApi) {
               : Date.now(),
           model: listed === undefined ? null : modelLabel(listed),
           queued,
+          ...(chain === undefined ? {} : { chain }),
         });
         finished.delete(workerId);
         await saveWorkers();
@@ -2815,6 +3031,17 @@ export default async function plugin(bb: BbPluginApi) {
           thread === undefined
             ? `Handed off to ${specialist} in thread ${workerId} (reference it to the user as @thread:${workerId}).`
             : formatFollowUpHeadline(specialist, workerId, delivery, mode ?? "queue");
+        if (then !== undefined) {
+          const stepsSummary = [specialist, ...then.map((s) => s.specialist)].join(
+            " -> ",
+          );
+          const finalSpecialist = then[then.length - 1]!.specialist;
+          return [
+            headline,
+            `Chain (${1 + then.length} steps): ${stepsSummary}. Each step starts automatically when the previous one finishes, passing its report forward.`,
+            `Only the final report (starting "[${finalSpecialist}]") or any step failure will wake this chat. Do not wait for it or do its work meanwhile.`,
+          ].join("\n");
+        }
         return [
           headline,
           `Its report reaches this chat as a message starting "[${specialist}]". Do not wait for it or do its work meanwhile.`,
@@ -3932,12 +4159,184 @@ export function parseStoredSages(
   return { sages, skippedRaw, corruptedRoot: false };
 }
 
+export const MAX_CHAIN_STEPS = 10;
+const MAX_CHAIN_REPORT_CHARS = 60_000;
+
+export const handoffChainStepSchema = z.object({
+  specialist: z
+    .string()
+    .trim()
+    .min(1)
+    .describe("The specialist's name for this step"),
+  task: z
+    .string()
+    .trim()
+    .min(1)
+    .max(100_000)
+    .describe(
+      "A self-contained brief for this step. The prior step's final report and thread id are appended automatically when this step starts.",
+    ),
+  project: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      "Optional project id or name for this step; defaults to the previous step's workspace.",
+    ),
+  reasoningLevel: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .optional()
+    .describe(
+      "Optional per-step reasoning level override; omit to use the specialist's default.",
+    ),
+});
+export type HandoffChainStep = z.infer<typeof handoffChainStepSchema>;
+
+export interface CompletedChainStep {
+  specialist: string;
+  threadId: string;
+  step: number;
+}
+
+export interface WorkerChain {
+  /** 1-based index of the currently running step. */
+  step: number;
+  /** Total steps in the chain (initial step + all `then` steps). */
+  total: number;
+  /** Remaining steps to run after the current step succeeds. */
+  remaining: HandoffChainStep[];
+  /** Steps already completed before the current step. */
+  completed: CompletedChainStep[];
+  /** Default workspace for subsequent steps that omit `project`. */
+  projectId: string;
+  environmentId: string | null;
+  /** Label passed as `requestedBy` to `specialists_handoff`. */
+  requestedBy: string;
+}
+
+export function formatChainStepTask(args: {
+  step: number;
+  total: number;
+  task: string;
+  previousSpecialist: string;
+  previousThreadId: string;
+  previousReport: string;
+  priorSteps?: CompletedChainStep[];
+}): string {
+  const report =
+    args.previousReport.length > MAX_CHAIN_REPORT_CHARS
+      ? `${args.previousReport.slice(0, MAX_CHAIN_REPORT_CHARS)}\n\n[truncated ${args.previousReport.length - MAX_CHAIN_REPORT_CHARS} chars; full output is in thread ${args.previousThreadId}]`
+      : args.previousReport;
+  const earlier =
+    args.priorSteps && args.priorSteps.length > 0
+      ? `\nEarlier steps: ${args.priorSteps.map((s) => `${s.step}. ${s.specialist} (thread ${s.threadId})`).join(" -> ")}`
+      : "";
+  return [
+    args.task,
+    "",
+    "---",
+    `Chain handoff (step ${args.step} of ${args.total}):${earlier}`,
+    `Previous step (${args.previousSpecialist}, thread ${args.previousThreadId}) completed with the following report:`,
+    "",
+    report || "(no text output)",
+  ].join("\n");
+}
+
+function formatCompletedTrail(steps: CompletedChainStep[]): string {
+  return steps
+    .map((s) => `${s.step}. ${s.specialist} (thread ${s.threadId})`)
+    .join("\n");
+}
+
+export function formatChainFinalReport(args: {
+  specialist: string;
+  threadId: string;
+  output: string;
+  step: number;
+  total: number;
+  completed: CompletedChainStep[];
+}): string {
+  const allSteps: CompletedChainStep[] = [
+    ...args.completed,
+    { specialist: args.specialist, threadId: args.threadId, step: args.step },
+  ];
+  return [
+    `[${args.specialist}] report (thread ${args.threadId}, chain step ${args.step}/${args.total}):`,
+    args.output,
+    "",
+    "Chain steps:",
+    formatCompletedTrail(allSteps),
+  ].join("\n");
+}
+
+export function formatChainFailureReport(args: {
+  specialist: string;
+  threadId: string;
+  error: string;
+  step: number;
+  total: number;
+  completed: CompletedChainStep[];
+  skipped: string[];
+}): string {
+  const lines = [
+    `[${args.specialist}] failed at chain step ${args.step}/${args.total} (thread ${args.threadId}): ${args.error}`,
+  ];
+  if (args.completed.length > 0) {
+    lines.push("", "Completed steps:", formatCompletedTrail(args.completed));
+  }
+  if (args.skipped.length > 0) {
+    lines.push(
+      "",
+      `Chain stopped; skipped remaining steps: ${args.skipped.join(" -> ")}.`,
+    );
+  }
+  return lines.join("\n");
+}
+
+export function formatChainAdvanceErrorReport(args: {
+  failedStep: number;
+  total: number;
+  nextSpecialist: string;
+  error: string;
+  previousSpecialist: string;
+  previousThreadId: string;
+  previousOutput: string;
+  completed: CompletedChainStep[];
+  skipped: string[];
+}): string {
+  const lines = [
+    `[${args.nextSpecialist}] failed to start at chain step ${args.failedStep}/${args.total}: ${args.error}`,
+  ];
+  if (args.completed.length > 0) {
+    lines.push("", "Completed steps:", formatCompletedTrail(args.completed));
+  }
+  if (args.skipped.length > 0) {
+    lines.push(
+      "",
+      `Chain stopped; skipped remaining steps: ${args.skipped.join(" -> ")}.`,
+    );
+  }
+  if (args.previousOutput) {
+    lines.push(
+      "",
+      `Previous step report (${args.previousSpecialist}, thread ${args.previousThreadId}):`,
+      args.previousOutput,
+    );
+  }
+  return lines.join("\n");
+}
+
 export function validateSageHandoffOptions(options: {
   project?: string;
   lane?: string;
   thread?: string;
   mode?: string;
   reasoningLevel?: string;
+  then?: readonly unknown[];
 }): void {
   if (
     options.project !== undefined &&
@@ -3955,6 +4354,11 @@ export function validateSageHandoffOptions(options: {
   if (options.reasoningLevel !== undefined && options.thread !== undefined) {
     throw new Error(
       "`reasoningLevel` only applies to a new handoff thread and cannot be combined with `thread`. Omit `reasoningLevel` for follow-ups.",
+    );
+  }
+  if (options.then !== undefined && options.lane !== undefined) {
+    throw new Error(
+      "Specialist chains (`then`) cannot be combined with `lane`. Omit `lane` to chain specialists directly under this chat.",
     );
   }
 }

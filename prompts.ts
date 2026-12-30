@@ -80,7 +80,11 @@ For work in another project than your workspace's, pass that project's name as
 project: the specialist runs in its base checkout and does not see your
 uncommitted changes.
 For a new handoff, omit reasoningLevel to use the specialist's default unless
-its description calls for another level.`;
+its description calls for another level.
+To run a multi-step sequence without waking this chat between steps, pass
+then: [{ specialist, task, project?, reasoningLevel? }, ...] (up to 10
+follow-up steps): each step starts automatically when the prior one succeeds,
+receiving its report; any failure stops the chain and reports here.`;
 
 export const ACOLYTE_PROMPT = `# Acolytes
 

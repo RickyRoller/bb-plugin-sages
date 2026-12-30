@@ -245,3 +245,32 @@ test("opening the popover refreshes thread titles via sdk.threads.get", async ()
     slot.unmount();
   }
 });
+
+test("chained specialist run displays step progress and upcoming specialists", async () => {
+  const chainedSage = sageOf("sage-4", "Art Pipeline", [
+    run("thr_chain_1", "lumiel", {
+      title: "lumiel: Generate hero concept",
+      chain: {
+        step: 1,
+        total: 3,
+        remaining: ["art-director", "reviewer"],
+      },
+    }),
+  ]);
+  const slot = await render({ sage: chainedSage, acolytes: [] });
+  try {
+    const trigger = slot.container.querySelector("button");
+    await act(async () => {
+      fireEvent.focus(trigger);
+    });
+    await waitFor(() => assert.ok(card()));
+    const chainEl = card().querySelector("[data-specialist-chain]");
+    assert.ok(chainEl);
+    assert.equal(
+      chainEl.textContent,
+      "step 1/3 · next: art-director → reviewer",
+    );
+  } finally {
+    slot.unmount();
+  }
+});

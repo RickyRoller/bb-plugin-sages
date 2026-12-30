@@ -516,3 +516,64 @@ test("sage_handoff forwards reasoningLevel as override for new threads and rejec
     await s.harness.lifecycle.dispose();
   }
 });
+
+test("sage_handoff chains multiple steps automatically and only wakes the sage at the end or on failure", async () => {
+  const s = await setup({ envoy: true });
+  try {
+    const badLane = await s.handoff(
+      {
+        specialist: "lumiel",
+        task: "Step 1",
+        lane: "UI",
+        then: [{ specialist: "art-director", task: "Step 2" }],
+      },
+      "turn-e",
+    );
+    assert.equal(badLane.isError, true);
+    assert.match(badLane.text, /cannot be combined with `lane`/i);
+
+    const res = await s.handoff({
+      specialist: "lumiel",
+      task: "Generate initial concept",
+      then: [
+        { specialist: "art-director", task: "Critique concept", reasoningLevel: "high" },
+        { specialist: "lumiel", task: "Revise concept" },
+        { specialist: "reviewer", task: "Final QA check", project: "proj_backend" },
+      ],
+    });
+    assert.equal(res.isError, false);
+    assert.match(res.text, /Chain \(4 steps\): lumiel -> art-director -> lumiel -> reviewer/);
+    assert.equal(s.handoffs.length, 1);
+
+    // Step 1 finishes -> automatically spawns step 2 (art-director with high reasoning).
+    await s.harness.events.emit("thread.idle", {
+      thread: makeThreadResponse({ id: "worker-1", projectId: "project-1", environmentId: "env-1", status: "idle" }),
+      lastAssistantText: "Generated /tmp/concept_v1.png",
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(s.handoffs.length, 2);
+    assert.equal(s.handoffs[1]!.specialist, "art-director");
+    assert.deepEqual(s.handoffs[1]!.override, { reasoningLevel: "high" });
+    assert.match(String(s.handoffs[1]!.task), /Generated \/tmp\/concept_v1\.png/);
+
+    // Step 2 finishes -> automatically spawns step 3 (lumiel).
+    await s.harness.events.emit("thread.idle", {
+      thread: makeThreadResponse({ id: "worker-2", projectId: "project-1", environmentId: "env-1", status: "idle" }),
+      lastAssistantText: "Needs warmer rim lighting",
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(s.handoffs.length, 3);
+    assert.equal(s.handoffs[2]!.specialist, "lumiel");
+    assert.match(String(s.handoffs[2]!.task), /Earlier steps: 1\. lumiel \(thread worker-1\)/);
+
+    // Step 3 fails -> chain stops before step 4.
+    await s.harness.events.emit("thread.failed", {
+      thread: makeThreadResponse({ id: "worker-3", projectId: "project-1", environmentId: "env-1", status: "idle" }),
+      error: "GPU out of memory",
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(s.handoffs.length, 3);
+  } finally {
+    await s.harness.lifecycle.dispose();
+  }
+});
