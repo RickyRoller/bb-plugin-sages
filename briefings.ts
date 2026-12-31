@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import {
   briefingDataSchema,
+  selectRolledMessageIds,
   type Briefing,
   type BriefingData,
   type BriefingMedia,
@@ -218,7 +219,7 @@ export class BriefingStore {
     const rollableSql = [
       "SELECT i, kind FROM messages",
       "WHERE sage = ? AND i >= ? AND i <= ?",
-      "AND kind IN ('work', 'sage') ORDER BY i ASC",
+      "AND kind IN ('user', 'work', 'acolyte', 'sage') ORDER BY i ASC",
     ].join(" ");
     const rangeSql = [
       "SELECT i, kind, text, date FROM messages",
@@ -438,26 +439,18 @@ export class BriefingStore {
     turnStart: number | null,
     positionI: number,
   ): number[] {
-    const merged = new Set<number>(existing.rolledMessageIds);
     const candidates = this.sql.rollableMessages.all(
       sageId,
       existing.anchorI,
       positionI,
     ) as { i: number; kind: string }[];
 
-    const currentTurnBoundary = turnStart ?? positionI + 1;
-    for (const candidate of candidates) {
-      // Keep the current turn's own sage reply visible; roll prior sage replies
-      // and all work reports from anchorI through this update.
-      if (candidate.kind === "sage" && candidate.i >= currentTurnBoundary) {
-        continue;
-      }
-      merged.add(candidate.i);
-    }
-
-    const sorted = [...merged].sort((left, right) => left - right);
-    if (sorted.length <= MAX_ROLLED_MESSAGES) return sorted;
-    return sorted.slice(sorted.length - MAX_ROLLED_MESSAGES);
+    return selectRolledMessageIds({
+      existingRolled: existing.rolledMessageIds,
+      messages: candidates,
+      currentTurnBoundary: turnStart ?? positionI + 1,
+      maxRolled: MAX_ROLLED_MESSAGES,
+    });
   }
 
   private resolveMessages(

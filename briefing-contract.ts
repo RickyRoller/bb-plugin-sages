@@ -213,6 +213,72 @@ export function resolveProgress(data: BriefingData): ResolvedProgress | null {
 }
 
 /**
+ * Identifies `sage` messages that directly reply to a `user` message.
+ * Those replies belong to the user's conversation and must never be hidden
+ * or rolled into a briefing card's collapsed history.
+ */
+export function protectedUserReplyIds(
+  messages: readonly Pick<TranscriptMessage, "i" | "kind">[],
+): Set<number> {
+  const protectedIds = new Set<number>();
+  let inUserTurn = false;
+  for (const message of messages) {
+    if (message.kind === "user") {
+      inUserTurn = true;
+    } else if (message.kind === "work" || message.kind === "acolyte") {
+      inUserTurn = false;
+    } else if (message.kind === "sage") {
+      if (inUserTurn) protectedIds.add(message.i);
+      inUserTurn = false;
+    }
+  }
+  return protectedIds;
+}
+
+/**
+ * Computes which message IDs should be rolled into an updated briefing card.
+ * Keeps prior rolled IDs (minus any direct user replies), rolls only
+ * unattended background `work`/`sage` messages after the latest `user`
+ * message, and never rolls direct replies to user messages or the current
+ * turn's own `sage` reply.
+ */
+export function selectRolledMessageIds(options: {
+  existingRolled: readonly number[];
+  messages: readonly Pick<TranscriptMessage, "i" | "kind">[];
+  currentTurnBoundary: number;
+  maxRolled: number;
+}): number[] {
+  const { existingRolled, messages, currentTurnBoundary, maxRolled } = options;
+  const userReplyIds = protectedUserReplyIds(messages);
+
+  let lastUserI = -1;
+  for (const message of messages) {
+    if (message.kind === "user" && message.i > lastUserI) {
+      lastUserI = message.i;
+    }
+  }
+
+  const merged = new Set<number>();
+  for (const id of existingRolled) {
+    if (!userReplyIds.has(id)) merged.add(id);
+  }
+
+  for (const message of messages) {
+    if (message.kind !== "work" && message.kind !== "sage") continue;
+    if (message.i <= lastUserI) continue;
+    if (message.kind === "sage") {
+      if (userReplyIds.has(message.i)) continue;
+      if (message.i >= currentTurnBoundary) continue;
+    }
+    merged.add(message.i);
+  }
+
+  const sorted = [...merged].sort((left, right) => left - right);
+  if (sorted.length <= maxRolled) return sorted;
+  return sorted.slice(sorted.length - maxRolled);
+}
+
+/**
  * Interleaves briefings into the message list at each briefing's `updatedI`
  * and hides non-user messages that were rolled into a visible briefing.
  */
@@ -231,12 +297,15 @@ export function foldTranscript<M extends TranscriptMessage>(
   const byMessageId = new Map<number, M>(
     messages.map((message) => [message.i, message]),
   );
+  const userReplyIds = protectedUserReplyIds(messages);
 
-  // Latest briefing claiming a rolled message owns it; user messages stay inline.
+  // Latest briefing claiming a rolled message owns it; user messages and
+  // direct sage replies to user messages stay inline.
   const hiddenIds = new Set<number>();
   const ownerByMessage = new Map<number, string>();
   for (const briefing of ordered) {
     for (const id of briefing.rolledMessageIds) {
+      if (userReplyIds.has(id)) continue;
       const msg = byMessageId.get(id);
       if (msg !== undefined && msg.kind === "user") continue;
       hiddenIds.add(id);
@@ -248,7 +317,9 @@ export function foldTranscript<M extends TranscriptMessage>(
   for (const briefing of ordered) {
     const byId = new Map<number, M>();
     for (const msg of briefing.rolledMessages ?? []) {
-      if (msg.kind !== "user") byId.set(msg.i, msg);
+      if (msg.kind !== "user" && !userReplyIds.has(msg.i)) {
+        byId.set(msg.i, msg);
+      }
     }
     for (const id of briefing.rolledMessageIds) {
       if (ownerByMessage.get(id) !== briefing.id) continue;

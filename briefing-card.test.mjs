@@ -41,6 +41,8 @@ const { loadPluginApp, renderSlot } =
   await import("@get-bb/plugin-sdk/testing/app");
 const { definePluginApp } = await import("@get-bb/plugin-sdk/app");
 const { BriefingCard, inferLinkKind } = await import("./briefing-card.tsx");
+const { foldTranscript, selectRolledMessageIds } =
+  await import("./briefing-contract.ts");
 
 const sampleBriefing = {
   id: "bf_12345678",
@@ -399,4 +401,85 @@ test("BriefingCard renders link-type icons for videos, images, PRs, docs, code, 
   } finally {
     slot.unmount();
   }
+});
+
+test("selectRolledMessageIds never rolls sage replies from user conversations", () => {
+  // Mirrors the Combat acolyte scenario: user kicks off work, chats back and
+  // forth while the specialist runs, then the specialist reports back and
+  // updates the existing briefing in place.
+  const messages = [
+    { i: 304, kind: "user" },
+    { i: 326, kind: "sage" }, // reply to 304 (initial briefing + handoff)
+    { i: 327, kind: "user" },
+    { i: 331, kind: "sage" }, // reply to 327
+    { i: 332, kind: "user" },
+    { i: 341, kind: "sage" }, // reply to 332
+    { i: 342, kind: "work" }, // specialist finished
+    { i: 352, kind: "sage" }, // current turn reply
+  ];
+
+  const rolled = selectRolledMessageIds({
+    existingRolled: [],
+    messages,
+    currentTurnBoundary: 342,
+    maxRolled: 60,
+  });
+
+  // Only the unattended specialist work report is rolled; all user-turn sage
+  // replies (326, 331, 341) and the current turn reply (352) stay visible.
+  assert.deepEqual(rolled, [342]);
+
+  // If a second unattended work update arrives with no user message in between,
+  // the prior unattended sage reply (352) IS rolled alongside both work reports.
+  const afterSecondWork = selectRolledMessageIds({
+    existingRolled: rolled,
+    messages: [
+      ...messages,
+      { i: 355, kind: "work" },
+      { i: 358, kind: "sage" },
+    ],
+    currentTurnBoundary: 355,
+    maxRolled: 60,
+  });
+  assert.deepEqual(afterSecondWork, [342, 352, 355]);
+});
+
+test("foldTranscript keeps direct sage replies to user messages visible even for legacy rolledMessageIds", () => {
+  const mk = (i, kind, text) => ({
+    i,
+    kind,
+    text,
+    date: "2026-12-31T07:00:00.000Z",
+  });
+  const messages = [
+    mk(304, "user", "Kick off baseline reset"),
+    mk(326, "sage", "Kicked off game-developer; let's talk mechanics while it runs."),
+    mk(327, "user", "Here are my resource ideas"),
+    mk(331, "sage", "Great order to build this..."),
+    mk(332, "user", "Sold on per-weapon resources"),
+    mk(341, "sage", "Locked in on all three points."),
+    mk(342, "work", "[game-developer] report: done"),
+    mk(352, "sage", "Verified game-developer; ready to merge."),
+  ];
+  const legacyBriefing = {
+    ...sampleBriefing,
+    id: "bf_legacy",
+    anchorI: 304,
+    updatedI: 352,
+    rolledMessageIds: [326, 331, 341, 342],
+    rolledMessages: [messages[1], messages[3], messages[5], messages[6]],
+  };
+
+  const entries = foldTranscript(messages, [legacyBriefing]);
+  const visibleMessageIds = entries
+    .filter((entry) => entry.kind === "message")
+    .map((entry) => entry.message.i);
+  assert.deepEqual(visibleMessageIds, [304, 326, 327, 331, 332, 341, 352]);
+
+  const briefingEntry = entries.find((entry) => entry.kind === "briefing");
+  assert.ok(briefingEntry);
+  assert.deepEqual(
+    briefingEntry.rolledMessages.map((msg) => msg.i),
+    [342],
+  );
 });

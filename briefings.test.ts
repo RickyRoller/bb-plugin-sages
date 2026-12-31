@@ -479,3 +479,46 @@ test("briefingsInWindow holds back briefings older than the loaded page until it
   assert.deepEqual(briefingsInWindow(briefings, [], false), []);
   assert.deepEqual(briefingsInWindow(briefings, [], true), []);
 });
+
+test("updating a briefing after an intervening user conversation does not roll the user's sage replies", () => {
+  const { chat, store } = setupDb();
+  try {
+    const [u0] = chat.append("user", "Kick off baseline reset");
+    const [s0] = chat.append("sage", "Started specialist; let's chat mechanics meanwhile.");
+    const first = store.upsert({
+      sageId: "sage-1",
+      input: briefingToolInputSchema.parse({
+        title: "Baseline reset",
+        status: "working",
+      }),
+      turnStart: u0!,
+      messageCount: chat.stats().messages,
+    });
+
+    chat.append("user", "Thoughts on weapon resources");
+    const [s1] = chat.append("sage", "Great breakdown on weapon resources.");
+    chat.append("user", "Let's lock that in");
+    const [s2] = chat.append("sage", "Locked in.");
+    const [w1] = chat.append("work", "[game-developer] report: done");
+    const [s3] = chat.append("sage", "Verified specialist work.");
+
+    const updated = store.upsert({
+      sageId: "sage-1",
+      input: briefingToolInputSchema.parse({
+        id: first.briefing.id,
+        title: "Baseline reset — ready",
+        status: "ready",
+      }),
+      turnStart: w1!,
+      messageCount: chat.stats().messages,
+    });
+
+    assert.deepEqual(updated.briefing.rolledMessageIds, [w1]);
+    assert.ok(!updated.briefing.rolledMessageIds.includes(s0!));
+    assert.ok(!updated.briefing.rolledMessageIds.includes(s1!));
+    assert.ok(!updated.briefing.rolledMessageIds.includes(s2!));
+    assert.ok(!updated.briefing.rolledMessageIds.includes(s3!));
+  } finally {
+    chat.dispose();
+  }
+});
