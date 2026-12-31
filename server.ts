@@ -1781,10 +1781,9 @@ export default async function plugin(bb: BbPluginApi) {
       } as unknown as Parameters<typeof bb.sdk.threads.send>[0]);
       return;
     }
-    if (sage.defaults === null) {
-      throw new Error(`${sage.name} has no turn to report to`);
-    }
-    await send(sageId, turnRequestSchema.parse({ ...sage.defaults, input }), {
+    const defaults =
+      sage.defaults ?? (await resolveTurnDefaultsForSage(sage));
+    await send(sageId, turnRequestSchema.parse({ ...defaults, input }), {
       kind,
       log: report,
     });
@@ -3600,14 +3599,110 @@ export default async function plugin(bb: BbPluginApi) {
     "Usage:",
     "  bb sages list [--json]",
     "  bb sages show <sage-id> [--json]",
-    "  bb sages create <name> [--topic <text>] [--instructions <text>] [--project <project-id>] [--lead <sage-id>] [--json]",
+    "  bb sages create <name> [--topic <text>] [--instructions <text> | --instructions-file <path>] [--project <project-id>] [--lead <sage-id>] [--provider <id>] [--model <name>] [--reasoning <level>] [--machine <host>] [--environment <env-id>] [--json]",
     "  bb sages edit <sage-id> [--name <text>] [--topic <text>] [--instructions <text> | --instructions-file <path>] [--envoy-instructions <text> | --envoy-instructions-file <path>] [--project <project-id|none>] [--json]",
-    "  bb sages send <sage-id> (<message> | --message-file <path>) [--json]",
+    "  bb sages send <sage-id> (<message> | --message-file <path>) [--provider <id>] [--model <name>] [--reasoning <level>] [--machine <host>] [--environment <env-id>] [--json]",
     "  bb sages lead <sage-id> <lead-sage-id|none> [--json]",
     "  bb sages watch <sage-id> [--notes <text>] [--persistent] [--off] [--ack-thread <thread-id> [--note <text>]] [--json]",
     "  bb sages remove <sage-id> [--json]",
     ...ENVOY_USAGE.split("\n").slice(1),
   ].join("\n");
+  async function resolveHostId(machine: string): Promise<string> {
+    const query = machine.trim();
+    const hosts = await bb.sdk.hosts.list();
+    const byId = hosts.find((host) => host.id === query);
+    if (byId !== undefined) return byId.id;
+    const lower = query.toLowerCase();
+    const byName = hosts.filter((host) => host.name.toLowerCase() === lower);
+    if (byName.length === 1) return byName[0]!.id;
+    if (byName.length > 1) {
+      throw new Error(
+        `Multiple machines match "${query}": ${byName.map((h) => `${h.name} (${h.id})`).join(", ")}. Pass the host id instead.`,
+      );
+    }
+    const available = hosts.map((h) => `${h.name} (${h.id})`).join(", ");
+    throw new Error(
+      `No machine matching "${query}".${available ? ` Available: ${available}` : ""}`,
+    );
+  }
+  async function resolveTurnDefaultsForSage(
+    sage: Sage,
+    overrides?: TurnExecutionOverrides,
+  ): Promise<Record<string, unknown>> {
+    const parent = sage.parentId === null ? null : findSage(sage.parentId);
+    const parentProjectId =
+      parent === null
+        ? null
+        : (parent.projectId ??
+          (typeof parent.defaults?.projectId === "string"
+            ? parent.defaults.projectId
+            : null));
+    const existingProjectId =
+      typeof sage.defaults?.projectId === "string"
+        ? sage.defaults.projectId
+        : null;
+    const targetProjectId =
+      existingProjectId ?? sage.projectId ?? parentProjectId;
+    const projects = await bb.sdk.projects.list({ includePersonal: true });
+    const project =
+      targetProjectId !== null
+        ? projects.find((each) => each.id === targetProjectId)
+        : projects.find((each) => each.kind === "personal");
+    if (project === undefined) {
+      throw new Error(
+        targetProjectId !== null
+          ? `No project with id ${targetProjectId}. Run "bb project list" to see ids.`
+          : `${sage.name} has no project and bb has no personal project to fall back to.`,
+      );
+    }
+    return buildTurnDefaults({
+      existingDefaults: sage.defaults,
+      parentDefaults: parent?.defaults ?? null,
+      project: {
+        id: project.id,
+        kind: project.kind,
+        defaultExecutionOptions:
+          (
+            project as {
+              defaultExecutionOptions?: ProjectDefaultsInfo["defaultExecutionOptions"];
+            }
+          ).defaultExecutionOptions ?? null,
+      },
+      overrides,
+    });
+  }
+  async function parseExecutionOverrides(
+    flags: Record<string, string>,
+  ): Promise<TurnExecutionOverrides | undefined> {
+    const hasAny =
+      flags.provider !== undefined ||
+      flags.model !== undefined ||
+      flags.reasoning !== undefined ||
+      flags.machine !== undefined ||
+      flags.environment !== undefined;
+    if (!hasAny) return undefined;
+    if (flags.machine !== undefined && flags.environment !== undefined) {
+      throw new Error("Cannot combine --machine and --environment.");
+    }
+    const hostId =
+      flags.machine === undefined
+        ? undefined
+        : await resolveHostId(flags.machine);
+    if (flags.environment !== undefined) {
+      await bb.sdk.environments.get({ environmentId: flags.environment });
+    }
+    return {
+      ...(flags.provider === undefined ? {} : { providerId: flags.provider }),
+      ...(flags.model === undefined ? {} : { model: flags.model }),
+      ...(flags.reasoning === undefined
+        ? {}
+        : { reasoningLevel: flags.reasoning }),
+      ...(hostId === undefined ? {} : { hostId }),
+      ...(flags.environment === undefined
+        ? {}
+        : { environmentId: flags.environment }),
+    };
+  }
   async function readText(path: string, cwd: string | undefined) {
     // Plugin commands run in the bb daemon, so the caller's stdin never
     // reaches them; `-` would otherwise read a file literally named "-".
@@ -3637,7 +3732,7 @@ export default async function plugin(bb: BbPluginApi) {
         name: "create",
         summary: "Create a sage",
         usage:
-          "bb sages create <name> [--topic <text>] [--instructions <text>] [--project <project-id>] [--lead <sage-id>] [--json]",
+          "bb sages create <name> [--topic <text>] [--instructions <text> | --instructions-file <path>] [--project <project-id>] [--lead <sage-id>] [--provider <id>] [--model <name>] [--reasoning <level>] [--machine <host>] [--environment <env-id>] [--json]",
       },
       {
         name: "edit",
@@ -3649,9 +3744,9 @@ export default async function plugin(bb: BbPluginApi) {
       {
         name: "send",
         summary:
-          "Send a sage a message: a fresh turn, or into the running one. From an agent's thread, it says which thread sent it",
+          "Send a sage a message: a fresh turn, or into the running one. Falls back to project/global defaults on a new sage. From an agent's thread, it says which thread sent it",
         usage:
-          "bb sages send <sage-id> (<message> | --message-file <path>) [--json]",
+          "bb sages send <sage-id> (<message> | --message-file <path>) [--provider <id>] [--model <name>] [--reasoning <level>] [--machine <host>] [--environment <env-id>] [--json]",
       },
       {
         name: "lead",
@@ -3702,7 +3797,12 @@ export default async function plugin(bb: BbPluginApi) {
           arg === "--instructions-file" ||
           arg === "--envoy-instructions" ||
           arg === "--envoy-instructions-file" ||
-          arg === "--message-file"
+          arg === "--message-file" ||
+          arg === "--provider" ||
+          arg === "--model" ||
+          arg === "--reasoning" ||
+          arg === "--machine" ||
+          arg === "--environment"
         ) {
           const value = argv[(index += 1)];
           if (value === undefined) return { exitCode: 1, stderr: usage };
@@ -3761,12 +3861,22 @@ export default async function plugin(bb: BbPluginApi) {
             );
           }
           case "create": {
+            if (
+              flags.instructions !== undefined &&
+              flags["instructions-file"] !== undefined
+            ) {
+              break;
+            }
+            const instructions =
+              flags["instructions-file"] === undefined
+                ? flags.instructions
+                : await readText(flags["instructions-file"], ctx.cwd);
             const input = rpcContract.sages_create.input.safeParse({
               name: rest.join(" "),
               topic: flags.topic,
               projectId: flags.project ?? null,
               parentId: flags.lead ?? null,
-              instructions: flags.instructions,
+              instructions,
             });
             if (!input.success) {
               return {
@@ -3774,6 +3884,7 @@ export default async function plugin(bb: BbPluginApi) {
                 stderr: `${z.prettifyError(input.error)}\n${usage}`,
               };
             }
+            const overrides = await parseExecutionOverrides(flags);
             const { projectId } = input.data;
             if (projectId !== null) {
               const projects = await bb.sdk.projects.list();
@@ -3784,7 +3895,14 @@ export default async function plugin(bb: BbPluginApi) {
                 };
               }
             }
-            const sage = await createUnder(input.data);
+            let sage = await createUnder(input.data);
+            if (overrides !== undefined) {
+              const defaults = await resolveTurnDefaultsForSage(
+                sage,
+                overrides,
+              );
+              sage = await updateSage(sage.id, { defaults });
+            }
             return reply(sage, `Created ${formatSage(sage)}`);
           }
           case "edit": {
@@ -3854,12 +3972,11 @@ export default async function plugin(bb: BbPluginApi) {
               return { exitCode: 1, stderr: "The message is empty." };
             }
             const sage = findSage(sageId);
-            if (sage.defaults === null) {
-              return {
-                exitCode: 1,
-                stderr: `${sage.name} has had no turn yet; send its first message in bb so it knows where to run.`,
-              };
-            }
+            const overrides = await parseExecutionOverrides(flags);
+            const defaults =
+              sage.defaults !== null && overrides === undefined
+                ? sage.defaults
+                : await resolveTurnDefaultsForSage(sage, overrides);
             // An agent's message says where it came from, so the sage can
             // answer it with bb thread tell instead of mistaking it for the user's.
             const text =
@@ -3870,7 +3987,7 @@ export default async function plugin(bb: BbPluginApi) {
               send(
                 sageId,
                 turnRequestSchema.parse({
-                  ...sage.defaults,
+                  ...defaults,
                   input: [{ type: "text", text, mentions: [] }],
                 }),
               ),
@@ -4389,4 +4506,123 @@ export function buildSpecialistsHandoffInput(args: {
       ? {}
       : { override: { reasoningLevel: args.reasoningLevel } }),
   };
+}
+
+export interface TurnExecutionOverrides {
+  providerId?: string;
+  model?: string;
+  reasoningLevel?: string;
+  hostId?: string;
+  environmentId?: string;
+}
+
+export interface ProjectDefaultsInfo {
+  id: string;
+  kind: "personal" | "standard";
+  defaultExecutionOptions?: {
+    providerId?: string;
+    model?: string;
+    reasoningLevel?: string;
+    serviceTier?: string;
+  } | null;
+}
+
+/**
+ * Builds the turn request defaults for a sage when starting a turn without
+ * prior UI-saved defaults (e.g. a brand-new sage messaged via CLI) or when
+ * applying explicit CLI execution overrides.
+ */
+export function buildTurnDefaults(args: {
+  existingDefaults: Record<string, unknown> | null;
+  parentDefaults?: Record<string, unknown> | null;
+  project: ProjectDefaultsInfo;
+  overrides?: TurnExecutionOverrides;
+}): Record<string, unknown> {
+  const overrides = args.overrides ?? {};
+  if (overrides.hostId !== undefined && overrides.environmentId !== undefined) {
+    throw new Error("Cannot combine --machine and --environment.");
+  }
+
+  const next: Record<string, unknown> = {};
+  if (args.existingDefaults !== null) {
+    Object.assign(next, args.existingDefaults);
+  } else {
+    const parent = args.parentDefaults ?? null;
+    if (parent !== null) {
+      if (parent.projectId === args.project.id) {
+        Object.assign(next, parent);
+      } else {
+        for (const key of [
+          "providerId",
+          "model",
+          "reasoningLevel",
+          "serviceTier",
+        ] as const) {
+          if (typeof parent[key] === "string" && parent[key] !== "") {
+            next[key] = parent[key];
+          }
+        }
+      }
+    } else if (args.project.defaultExecutionOptions != null) {
+      const exec = args.project.defaultExecutionOptions;
+      if (exec.providerId) next.providerId = exec.providerId;
+      if (exec.model) next.model = exec.model;
+      if (exec.reasoningLevel) next.reasoningLevel = exec.reasoningLevel;
+      if (exec.serviceTier) next.serviceTier = exec.serviceTier;
+    }
+    next.projectId = args.project.id;
+  }
+
+  if (typeof next.projectId !== "string" || !next.projectId) {
+    next.projectId = args.project.id;
+  }
+
+  if (overrides.environmentId !== undefined) {
+    next.environment = {
+      type: "reuse",
+      environmentId: overrides.environmentId,
+    };
+  } else if (overrides.hostId !== undefined) {
+    next.environment =
+      args.project.kind === "personal"
+        ? {
+            type: "host",
+            hostId: overrides.hostId,
+            workspace: { type: "personal" },
+          }
+        : {
+            type: "host",
+            hostId: overrides.hostId,
+            workspace: { type: "unmanaged", path: null },
+          };
+  } else if (next.environment === undefined || next.environment === null) {
+    next.environment =
+      args.project.kind === "personal"
+        ? { type: "host", workspace: { type: "personal" } }
+        : { type: "project-default" };
+  }
+
+  const existingSources =
+    next.executionInputSources &&
+    typeof next.executionInputSources === "object" &&
+    !Array.isArray(next.executionInputSources)
+      ? { ...(next.executionInputSources as Record<string, string>) }
+      : {};
+  existingSources.permissionMode = "explicit";
+  if (overrides.providerId !== undefined) {
+    next.providerId = overrides.providerId;
+    existingSources.providerId = "explicit";
+  }
+  if (overrides.model !== undefined) {
+    next.model = overrides.model;
+    existingSources.model = "explicit";
+  }
+  if (overrides.reasoningLevel !== undefined) {
+    next.reasoningLevel = overrides.reasoningLevel;
+    existingSources.reasoningLevel = "explicit";
+  }
+
+  next.permissionMode = "full";
+  next.executionInputSources = existingSources;
+  return next;
 }

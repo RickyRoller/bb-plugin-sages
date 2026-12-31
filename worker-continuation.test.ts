@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   MAX_CHAIN_STEPS,
   buildSpecialistsHandoffInput,
+  buildTurnDefaults,
   formatChainAdvanceErrorReport,
   formatChainFailureReport,
   formatChainFinalReport,
@@ -251,4 +252,136 @@ test("formatChainFinalReport, formatChainFailureReport, and formatChainAdvanceEr
   );
   assert.match(advanceErr, /Saved \/tmp\/out\.png/);
   assert.match(advanceErr, /skipped remaining steps: reviewer\./);
+});
+
+test("buildTurnDefaults falls back to project-default or personal workspace for brand-new sages", () => {
+  const standardNoExec = buildTurnDefaults({
+    existingDefaults: null,
+    project: { id: "proj_ce", kind: "standard", defaultExecutionOptions: null },
+  });
+  assert.deepEqual(standardNoExec, {
+    projectId: "proj_ce",
+    environment: { type: "project-default" },
+    permissionMode: "full",
+    executionInputSources: { permissionMode: "explicit" },
+  });
+
+  const standardWithExec = buildTurnDefaults({
+    existingDefaults: null,
+    project: {
+      id: "proj_ce",
+      kind: "standard",
+      defaultExecutionOptions: {
+        providerId: "antigravity",
+        model: "gemini-4-neon",
+        reasoningLevel: "high",
+        serviceTier: "default",
+      },
+    },
+  });
+  assert.deepEqual(standardWithExec, {
+    projectId: "proj_ce",
+    providerId: "antigravity",
+    model: "gemini-4-neon",
+    reasoningLevel: "high",
+    serviceTier: "default",
+    environment: { type: "project-default" },
+    permissionMode: "full",
+    executionInputSources: { permissionMode: "explicit" },
+  });
+
+  const personal = buildTurnDefaults({
+    existingDefaults: null,
+    project: { id: "proj_personal", kind: "personal" },
+  });
+  assert.deepEqual(personal, {
+    projectId: "proj_personal",
+    environment: { type: "host", workspace: { type: "personal" } },
+    permissionMode: "full",
+    executionInputSources: { permissionMode: "explicit" },
+  });
+});
+
+test("buildTurnDefaults inherits parent defaults safely and applies CLI execution overrides", () => {
+  const parentDefaults = {
+    projectId: "proj_a",
+    providerId: "claude-code",
+    model: "claude-opus-5-5",
+    reasoningLevel: "medium",
+    environment: { type: "reuse", environmentId: "env_parent" },
+  };
+
+  const sameProjectChild = buildTurnDefaults({
+    existingDefaults: null,
+    parentDefaults,
+    project: { id: "proj_a", kind: "standard" },
+  });
+  assert.deepEqual(sameProjectChild.environment, {
+    type: "reuse",
+    environmentId: "env_parent",
+  });
+  assert.equal(sameProjectChild.model, "claude-opus-5-5");
+
+  const otherProjectChild = buildTurnDefaults({
+    existingDefaults: null,
+    parentDefaults,
+    project: { id: "proj_b", kind: "standard" },
+  });
+  assert.equal(otherProjectChild.projectId, "proj_b");
+  assert.equal(otherProjectChild.model, "claude-opus-5-5");
+  assert.deepEqual(otherProjectChild.environment, { type: "project-default" });
+
+  const overridden = buildTurnDefaults({
+    existingDefaults: {
+      projectId: "proj_a",
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      environment: { type: "reuse", environmentId: "env_old" },
+    },
+    project: { id: "proj_a", kind: "standard" },
+    overrides: {
+      providerId: "codex",
+      model: "gpt-6.3-astra",
+      reasoningLevel: "high",
+      hostId: "host_123",
+    },
+  });
+  assert.deepEqual(overridden, {
+    projectId: "proj_a",
+    providerId: "codex",
+    model: "gpt-6.3-astra",
+    reasoningLevel: "high",
+    environment: {
+      type: "host",
+      hostId: "host_123",
+      workspace: { type: "unmanaged", path: null },
+    },
+    permissionMode: "full",
+    executionInputSources: {
+      permissionMode: "explicit",
+      providerId: "explicit",
+      model: "explicit",
+      reasoningLevel: "explicit",
+    },
+  });
+
+  const envOverride = buildTurnDefaults({
+    existingDefaults: null,
+    project: { id: "proj_a", kind: "standard" },
+    overrides: { environmentId: "env_explicit" },
+  });
+  assert.deepEqual(envOverride.environment, {
+    type: "reuse",
+    environmentId: "env_explicit",
+  });
+
+  assert.throws(
+    () =>
+      buildTurnDefaults({
+        existingDefaults: null,
+        project: { id: "proj_a", kind: "standard" },
+        overrides: { hostId: "host_1", environmentId: "env_1" },
+      }),
+    /Cannot combine --machine and --environment/,
+  );
 });
