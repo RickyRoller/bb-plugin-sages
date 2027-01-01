@@ -135,6 +135,10 @@ export function SageWatchPopover({
                 Active ({watch.persistent ? "persistent" : "auto-disarm"})
               </span>
               {watch.armedBy === "sage" ? <span>· armed by agent</span> : null}
+              {(watch.scope ?? (watch.armedBy === "sage" ? "specialists" : "all")) ===
+              "specialists" ? (
+                <span>· specialists only</span>
+              ) : null}
               {watch.flagsCount > 0 ? (
                 <span>
                   · {watch.flagsCount}{" "}

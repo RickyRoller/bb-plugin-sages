@@ -73,15 +73,21 @@ import {
   ackWatchedThread,
   buildWatcherPrompt,
   createThreadWatchState,
+  defaultWatchScope,
+  extractLatestEventSeq,
   ingestThreadEvents,
   parseWatcherVerdict,
+  resolveWatchScope,
   sageWatchSchema,
   shouldEvaluateThread,
+  shouldWatchRole,
   verdictToSystemIssue,
+  watchScopeSchema,
   watchToolParameters,
   type RawThreadEvent,
   type SageWatch,
   type ThreadWatchState,
+  type WatchScope,
 } from "./watcher.ts";
 import {
   COMPACTION_PROMPT,
@@ -301,6 +307,7 @@ export const rpcContract = defineRpcContract({
       active: z.boolean(),
       persistent: z.boolean().optional(),
       notes: z.string().trim().max(WATCH_NOTES_MAX_CHARS).optional(),
+      scope: watchScopeSchema.optional(),
     }),
     output: sageSchema,
   },
@@ -2174,7 +2181,9 @@ export default async function plugin(bb: BbPluginApi) {
       active: boolean;
       persistent?: boolean;
       notes?: string;
+      scope?: WatchScope;
       armedBy: "user" | "sage";
+      armingThreadId?: string | null;
     },
   ): Promise<Sage> {
     const sage = findSage(id);
@@ -2208,12 +2217,52 @@ export default async function plugin(bb: BbPluginApi) {
         `Watch notes must be at most ${WATCH_NOTES_MAX_CHARS} characters (got ${normalizedNotes.length})`,
       );
     }
+    const nextScope: WatchScope =
+      opts.scope ??
+      (prev?.active
+        ? resolveWatchScope(prev)
+        : defaultWatchScope(opts.armedBy));
+    const directRole = sage.parentId === null ? "sage" : "acolyte";
+    const targetThreadId = opts.armingThreadId ?? sage.threadId;
+    if (nextScope === "specialists") {
+      if (targetThreadId !== null) watchStates.delete(targetThreadId);
+      if (sage.threadId !== null && sage.threadId !== targetThreadId) {
+        watchStates.delete(sage.threadId);
+      }
+    } else if (
+      targetThreadId !== null &&
+      !watchStates.has(targetThreadId) &&
+      (!prev?.active || resolveWatchScope(prev) !== "all")
+    ) {
+      const latestEvents = await bb.sdk.threads.events
+        .list({
+          threadId: targetThreadId,
+          order: "desc",
+          limit: "1",
+        })
+        .catch(() => []);
+      const cursorSeq = extractLatestEventSeq(
+        latestEvents as unknown as ReadonlyArray<{ seq?: unknown }>,
+      );
+      watchStates.set(
+        targetThreadId,
+        createThreadWatchState({
+          threadId: targetThreadId,
+          sageId: sage.id,
+          role: directRole,
+          specialistName: null,
+          title: null,
+          cursorSeq,
+        }),
+      );
+    }
     const nextWatch: SageWatch = {
       active: true,
       persistent: opts.persistent ?? prev?.persistent ?? false,
       notes: normalizedNotes,
       armedAt: prev?.active ? prev.armedAt : new Date().toISOString(),
       armedBy: prev?.active ? prev.armedBy : opts.armedBy,
+      scope: nextScope,
       lastCheckedAt: prev?.active ? prev.lastCheckedAt : null,
       flagsCount: prev?.active ? prev.flagsCount : 0,
     };
@@ -2234,17 +2283,20 @@ export default async function plugin(bb: BbPluginApi) {
     specialistName: string | null;
   } | null {
     const directSage = sageOfThread(threadId);
-    if (directSage?.watch?.active) {
-      return {
-        sage: directSage,
-        role: directSage.parentId === null ? "sage" : "acolyte",
-        specialistName: null,
-      };
+    if (directSage) {
+      const directRole = directSage.parentId === null ? "sage" : "acolyte";
+      if (shouldWatchRole(directSage.watch, directRole)) {
+        return {
+          sage: directSage,
+          role: directRole,
+          specialistName: null,
+        };
+      }
     }
     const worker = workers.get(threadId);
     if (worker) {
       const owner = sages.find((each) => each.id === worker.sageId);
-      if (owner?.watch?.active) {
+      if (owner && shouldWatchRole(owner.watch, "specialist")) {
         return {
           sage: owner,
           role: "specialist",
@@ -2595,8 +2647,8 @@ export default async function plugin(bb: BbPluginApi) {
       if (parentId !== undefined) await moveSage(id, parentId);
       return updateSage(id, patch);
     },
-    sages_watch: ({ id, active, persistent, notes }) =>
-      setSageWatch(id, { active, persistent, notes, armedBy: "user" }),
+    sages_watch: ({ id, active, persistent, notes, scope }) =>
+      setSageWatch(id, { active, persistent, notes, scope, armedBy: "user" }),
     sages_remove: async ({ id }) => ({ removed: await removeSage(id) }),
     sages_send: async ({ id, request, requestId }) => {
       findSage(id);
@@ -3526,18 +3578,25 @@ export default async function plugin(bb: BbPluginApi) {
           active: input.action === "start",
           persistent: input.persistent,
           notes: input.notes,
+          scope: input.scope,
           armedBy: "sage",
+          armingThreadId: threadId,
         });
         if (!updated.watch?.active) {
           return `Disarmed the trajectory watcher on "${updated.name}".`;
         }
+        const scope = resolveWatchScope(updated.watch);
+        const targetLabel =
+          scope === "specialists"
+            ? `specialists spawned by "${updated.name}"`
+            : `"${updated.name}" and any specialists you spawn`;
         const mode = updated.watch.persistent
           ? "persistent (stays armed until stopped)"
           : "auto-disarm when this turn and all spawned specialists finish";
         const notesSuffix = updated.watch.notes
           ? ` Guardrails: "${updated.watch.notes}".`
           : "";
-        return `Armed trajectory watcher on "${updated.name}" and any specialists you spawn (${mode}).${notesSuffix} Off-the-rails issues will be flagged to the project's Systems Auditor.`;
+        return `Armed trajectory watcher on ${targetLabel} (${mode}).${notesSuffix} Off-the-rails issues will be flagged to the project's Systems Auditor.`;
       }),
   });
   // A thread is a sage's turn when its metadata names a sage. The metadata
@@ -3794,7 +3853,7 @@ export default async function plugin(bb: BbPluginApi) {
         summary:
           "Arm, disarm, or acknowledge a thread on the opt-in trajectory watcher",
         usage:
-          "bb sages watch <sage-id> [--notes <text>] [--persistent] [--off] [--ack-thread <thread-id> [--note <text>]] [--json]",
+          "bb sages watch <sage-id> [--notes <text>] [--scope specialists|all] [--persistent] [--off] [--ack-thread <thread-id> [--note <text>]] [--json]",
       },
     ],
     async run(argv, ctx) {
@@ -3816,6 +3875,7 @@ export default async function plugin(bb: BbPluginApi) {
           arg === "--name" ||
           arg === "--notes" ||
           arg === "--note" ||
+          arg === "--scope" ||
           arg === "--ack-thread" ||
           arg === "--instructions-file" ||
           arg === "--envoy-instructions" ||
@@ -4145,16 +4205,26 @@ export default async function plugin(bb: BbPluginApi) {
               );
             }
             const active = !boolFlags.has("off");
+            const scope =
+              flags.scope !== undefined
+                ? watchScopeSchema.parse(flags.scope)
+                : undefined;
             const updated = await setSageWatch(id, {
               active,
               persistent: boolFlags.has("persistent") ? true : undefined,
               notes: flags.notes,
+              scope,
               armedBy: "user",
             });
+            const scopeTag =
+              updated.watch?.active &&
+              resolveWatchScope(updated.watch) === "specialists"
+                ? " [specialists]"
+                : "";
             return reply(
               { sage: updated },
               updated.watch?.active
-                ? `Watching ${updated.name} (${updated.id})${updated.watch.persistent ? " [persistent]" : " [auto-disarm]"}${updated.watch.notes ? ` — ${updated.watch.notes}` : ""}.`
+                ? `Watching ${updated.name} (${updated.id})${updated.watch.persistent ? " [persistent]" : " [auto-disarm]"}${scopeTag}${updated.watch.notes ? ` — ${updated.watch.notes}` : ""}.`
                 : `Stopped watching ${updated.name} (${updated.id}).`,
             );
           }

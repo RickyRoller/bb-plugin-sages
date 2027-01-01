@@ -7,10 +7,14 @@ import {
   ackWatchedThread,
   buildWatcherPrompt,
   createThreadWatchState,
+  defaultWatchScope,
+  extractLatestEventSeq,
   ingestThreadEvents,
   parseWatcherVerdict,
+  resolveWatchScope,
   sageWatchSchema,
   shouldEvaluateThread,
+  shouldWatchRole,
   verdictToSystemIssue,
   type RawThreadEvent,
 } from "./watcher.ts";
@@ -379,4 +383,160 @@ test("parseStoredSages repairs oversized watch.notes, preserves invalid entries,
   const empty = parseStoredSages(undefined, log);
   assert.equal(empty.corruptedRoot, false);
   assert.deepEqual(empty.sages, []);
+});
+
+test("watch scope defaults to specialists when armed by sage and all when armed by user", () => {
+  assert.equal(defaultWatchScope("sage"), "specialists");
+  assert.equal(defaultWatchScope("user"), "all");
+
+  // Legacy/omitted scope on a sage-armed watch excludes the sage/acolyte itself,
+  // while still watching its spawned specialists.
+  const sageArmed = sageWatchSchema.parse({
+    active: true,
+    armedAt: "2027-01-01T00:00:00.000Z",
+    armedBy: "sage",
+  });
+  assert.equal(resolveWatchScope(sageArmed), "specialists");
+  assert.equal(shouldWatchRole(sageArmed, "sage"), false);
+  assert.equal(shouldWatchRole(sageArmed, "acolyte"), false);
+  assert.equal(shouldWatchRole(sageArmed, "specialist"), true);
+
+  // Explicit scope: "all" on a sage-armed watch watches both coordinator and specialists.
+  const sageArmedAll = sageWatchSchema.parse({
+    active: true,
+    armedAt: "2027-01-01T00:00:00.000Z",
+    armedBy: "sage",
+    scope: "all",
+  });
+  assert.equal(resolveWatchScope(sageArmedAll), "all");
+  assert.equal(shouldWatchRole(sageArmedAll, "sage"), true);
+  assert.equal(shouldWatchRole(sageArmedAll, "acolyte"), true);
+  assert.equal(shouldWatchRole(sageArmedAll, "specialist"), true);
+
+  // User-armed watch defaults to "all", but can opt into "specialists".
+  const userArmed = sageWatchSchema.parse({
+    active: true,
+    armedAt: "2027-01-01T00:00:00.000Z",
+    armedBy: "user",
+  });
+  assert.equal(resolveWatchScope(userArmed), "all");
+  assert.equal(shouldWatchRole(userArmed, "sage"), true);
+  assert.equal(shouldWatchRole(userArmed, "acolyte"), true);
+  assert.equal(shouldWatchRole(userArmed, "specialist"), true);
+
+  const userArmedSpec = sageWatchSchema.parse({
+    active: true,
+    armedAt: "2027-01-01T00:00:00.000Z",
+    armedBy: "user",
+    scope: "specialists",
+  });
+  assert.equal(shouldWatchRole(userArmedSpec, "acolyte"), false);
+  assert.equal(shouldWatchRole(userArmedSpec, "specialist"), true);
+
+  // Inactive or null watches never match any role.
+  assert.equal(shouldWatchRole(null, "specialist"), false);
+  assert.equal(shouldWatchRole({ ...userArmed, active: false }, "specialist"), false);
+});
+
+test("watcher prompts distinguish sage/acolyte coordinator duties from specialist guardrails", () => {
+  assert.match(
+    WATCHER_SYSTEM_PROMPT,
+    /sage.*acolyte.*coordinator/i,
+  );
+  assert.match(
+    WATCHER_SYSTEM_PROMPT,
+    /post-handoff verification, merging, pushing, and cleanup/i,
+  );
+
+  const acolyteState = createThreadWatchState({
+    threadId: "thr_acolyte1",
+    sageId: "03f97ec2",
+    role: "acolyte",
+    now: 0,
+  });
+  const acolytePrompt = buildWatcherPrompt({
+    state: acolyteState,
+    sageName: "Combat",
+    isAcolyte: true,
+    watchNotes: "Instance-only work. Never touch main.",
+    reason: "steps",
+  });
+  assert.match(acolytePrompt, /^Role: acolyte \(coordinator/m);
+  assert.match(
+    acolytePrompt,
+    /specialist-scoped guardrails apply to delegated workers, not to coordinator duties/i,
+  );
+
+  const specialistState = createThreadWatchState({
+    threadId: "thr_spec_role",
+    sageId: "03f97ec2",
+    role: "specialist",
+    specialistName: "game-developer",
+    now: 0,
+  });
+  const specialistPrompt = buildWatcherPrompt({
+    state: specialistState,
+    sageName: "Combat",
+    isAcolyte: true,
+    watchNotes: "Instance-only work. Never touch main.",
+    reason: "steps",
+  });
+  assert.match(
+    specialistPrompt,
+    /^Role: specialist \(delegated worker — specialist-scoped guardrails apply strictly\)/m,
+  );
+});
+
+test("mid-turn arming seeds cursorSeq and ignores pre-arm setup tool steps", () => {
+  const preArmEvents: RawThreadEvent[] = [
+    {
+      seq: 1,
+      type: "client/turn/requested",
+      data: { input: [{ type: "text", text: "Coordinate raptor blitz feature" }] },
+    },
+    ...Array.from({ length: 12 }, (_, idx) => ({
+      seq: idx + 2,
+      type: "item/completed",
+      data: {
+        item: {
+          type: "commandExecution",
+          command: `git status --step=${idx + 1}`,
+          exitCode: 0,
+        },
+      },
+    })),
+  ];
+
+  // Seeding cursorSeq from the thread's latest event ignores all pre-arm steps.
+  const latestSeq = extractLatestEventSeq([{ seq: 13 }]);
+  assert.equal(latestSeq, 13);
+
+  const state = createThreadWatchState({
+    threadId: "thr_midturn",
+    sageId: "03f97ec2",
+    role: "acolyte",
+    cursorSeq: latestSeq,
+    now: 1_000,
+  });
+
+  // Replaying pre-arm events plus a single post-arm step must not trip evaluation.
+  ingestThreadEvents(state, [
+    ...preArmEvents,
+    {
+      seq: 14,
+      type: "item/completed",
+      data: {
+        item: {
+          type: "commandExecution",
+          command: "git log -1",
+          exitCode: 0,
+        },
+      },
+    },
+  ]);
+
+  assert.equal(state.cursorSeq, 14);
+  assert.equal(state.totalToolSteps, 1);
+  assert.equal(state.stepsSinceCheck, 1);
+  assert.equal(shouldEvaluateThread(state, 500_000), null);
 });

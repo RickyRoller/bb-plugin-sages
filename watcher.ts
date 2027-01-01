@@ -9,9 +9,16 @@ export const WATCH_TOOL = "sage_watch";
 export const WATCH_NOTES_MAX_CHARS = 2000;
 
 export const WATCH_DESCRIPTION =
-  "Arm or disarm an automated watcher on yourself and any specialists you spawn for this task. Use this opt-in tool when starting a large, multi-step, or risky task where you or your specialists might drift, thrash, or build an expensive workaround instead of fixing the root cause. If the watcher spots off-the-rails work, it alerts the project's Systems Auditor.";
+  "Arm or disarm an automated watcher on specialists you spawn (and optionally yourself) for this task. Use this opt-in tool when starting a large, multi-step, or risky task where specialists might drift, thrash, or build an expensive workaround instead of fixing the root cause. If the watcher spots off-the-rails work, it alerts the project's Systems Auditor.";
 
-export const WATCH_INSTRUCTIONS = `sage_watch arms or disarms an automated background watcher on your thread and every specialist thread you spawn. Use it proactively—but selectively—when kicking off a big, complex, or risky task where you or your specialists could silently go off the rails (e.g., building a massive workaround instead of fixing the root cause, thrashing on repeated errors, or drifting out of scope). Pass concise guardrails in \`notes\` describing what "staying on track" means for this task. By default the watcher auto-disarms once you and all your specialists finish; pass \`persistent: true\` only if you want it to stay armed across turns.`;
+export const WATCH_INSTRUCTIONS = `sage_watch arms or disarms an automated background watcher. By default (scope: "specialists"), it watches every specialist thread you spawn—not your own coordinator thread—so specialist guardrails (like "instance-only" or "never touch main") do not flag your own post-handoff verification, merging, or pushing. Pass \`scope: "all"\` only if you also want your own thread watched. Use it proactively—but selectively—when kicking off a big, complex, or risky task where specialists could silently go off the rails (e.g., building a massive workaround instead of fixing the root cause, thrashing on repeated errors, or drifting out of scope). Pass concise guardrails in \`notes\` describing what "staying on track" means for this task. By default the watcher auto-disarms once you and all your specialists finish; pass \`persistent: true\` only if you want it to stay armed across turns.`;
+
+export const watchScopeSchema = z.enum(["specialists", "all"]);
+export type WatchScope = z.infer<typeof watchScopeSchema>;
+
+export function defaultWatchScope(armedBy: "user" | "sage"): WatchScope {
+  return armedBy === "sage" ? "specialists" : "all";
+}
 
 export const sageWatchSchema = z.object({
   active: z.boolean(),
@@ -19,16 +26,32 @@ export const sageWatchSchema = z.object({
   notes: z.string().max(WATCH_NOTES_MAX_CHARS).default(""),
   armedAt: z.string(),
   armedBy: z.enum(["user", "sage"]).default("user"),
+  scope: watchScopeSchema.optional(),
   lastCheckedAt: z.string().nullable().default(null),
   flagsCount: z.number().int().min(0).default(0),
 });
 export type SageWatch = z.infer<typeof sageWatchSchema>;
 
+export function resolveWatchScope(
+  watch: Pick<SageWatch, "armedBy" | "scope">,
+): WatchScope {
+  return watch.scope ?? defaultWatchScope(watch.armedBy);
+}
+
+export function shouldWatchRole(
+  watch: Pick<SageWatch, "active" | "armedBy" | "scope"> | null | undefined,
+  role: "sage" | "acolyte" | "specialist",
+): boolean {
+  if (!watch?.active) return false;
+  if (role === "specialist") return true;
+  return resolveWatchScope(watch) === "all";
+}
+
 export const watchToolParameters = z.object({
   action: z
     .enum(["start", "stop"])
     .default("start")
-    .describe("Whether to start or stop watching this sage/acolyte and its specialists"),
+    .describe("Whether to start or stop watching"),
   notes: z
     .string()
     .trim()
@@ -36,6 +59,11 @@ export const watchToolParameters = z.object({
     .optional()
     .describe(
       "Optional guardrails or intent for the watcher (e.g. 'Fix the root cause in the importer; flag if a specialist starts writing a custom workaround or rewriting unrelated systems')",
+    ),
+  scope: watchScopeSchema
+    .optional()
+    .describe(
+      'Which threads to watch. Default "specialists" watches only specialists you spawn (preventing specialist guardrails from flagging your own coordinator merges/pushes/cleanup). Pass "all" to also watch your own thread.',
     ),
   persistent: z
     .boolean()
@@ -102,15 +130,22 @@ export function createThreadWatchState(init: {
   role: "sage" | "acolyte" | "specialist";
   specialistName?: string | null;
   title?: string | null;
+  cursorSeq?: number;
   now?: number;
 }): ThreadWatchState {
+  const initialCursor =
+    typeof init.cursorSeq === "number" &&
+    Number.isFinite(init.cursorSeq) &&
+    init.cursorSeq > 0
+      ? Math.floor(init.cursorSeq)
+      : 0;
   return {
     threadId: init.threadId,
     sageId: init.sageId,
     role: init.role,
     specialistName: init.specialistName ?? null,
     title: init.title ?? null,
-    cursorSeq: 0,
+    cursorSeq: initialCursor,
     goal: "",
     entries: [],
     totalToolSteps: 0,
@@ -121,6 +156,21 @@ export function createThreadWatchState(init: {
     flaggedSummaries: [],
     checking: false,
   };
+}
+
+/** Extracts the highest numeric event sequence from a list of thread events. */
+export function extractLatestEventSeq(
+  events: ReadonlyArray<{ seq?: unknown }>,
+): number {
+  let max = 0;
+  for (const event of events) {
+    const raw = event?.seq;
+    const seq = typeof raw === "number" ? raw : Number(raw);
+    if (Number.isFinite(seq) && seq > max) {
+      max = Math.floor(seq);
+    }
+  }
+  return max;
 }
 
 function clamp(text: string, max: number): string {
@@ -359,6 +409,7 @@ Do NOT flag:
 - Normal continuation of work after calling \`report_system_issue\` (that tool is asynchronous and explicitly instructs the agent not to wait and to continue its task).
 - Narrow mitigations, guards, or edits explicitly authorized by a \`[user]\` steering/triage message (e.g., \`[Pipeline Triage — Lane 2 APPROVED: ...]\`) or recorded as \`[watcher ack]\` / \`[acked]\`.
 - Issues that were ALREADY flagged or acknowledged (listed under "Previously flagged").
+- When the target role is \`sage\` or \`acolyte\` (a coordinator), do NOT flag it for specialist-scoped guardrails (such as "instance-only", "never touch main", or "do not merge/push"). Specialist guardrails apply to delegated specialists; the owning sage or acolyte is authorized to perform post-handoff verification, merging, pushing, and cleanup.
 
 Respond with ONLY a single JSON object (no markdown prose outside it):
 {
@@ -381,8 +432,13 @@ export function buildWatcherPrompt(params: {
     state.role === "specialist"
       ? `Specialist "${state.specialistName ?? "unknown"}" spawned by ${isAcolyte ? "acolyte" : "sage"} "${sageName}"`
       : `${isAcolyte ? "Acolyte" : "Sage"} "${sageName}"`;
+  const roleNote =
+    state.role === "specialist"
+      ? "specialist (delegated worker — specialist-scoped guardrails apply strictly)"
+      : `${state.role} (coordinator — owns delegation, post-handoff verification, merging, pushing, and cleanup; specialist-scoped guardrails apply to delegated workers, not to coordinator duties)`;
   const lines = [
     `Target: ${who}`,
+    `Role: ${roleNote}`,
     `Thread: ${state.threadId}${state.title ? ` (${state.title})` : ""}`,
     `Trigger: ${reason} (total steps: ${state.totalToolSteps}, steps since last check: ${state.stepsSinceCheck}, consecutive errors: ${state.consecutiveErrors})`,
   ];
