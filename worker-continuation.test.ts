@@ -8,6 +8,7 @@ import {
   formatChainFailureReport,
   formatChainFinalReport,
   formatChainStepTask,
+  formatWorkerModelLabel,
   handoffChainStepSchema,
   hasEnvironmentDirectorySwitchInLatestTurn,
   validateSageHandoffOptions,
@@ -384,4 +385,25 @@ test("buildTurnDefaults inherits parent defaults safely and applies CLI executio
       }),
     /Cannot combine --machine and --environment/,
   );
+});
+
+test("formatWorkerModelLabel reflects per-handoff reasoningLevel override and preserves existing follow-up label", () => {
+  const preset = {
+    providerId: "codex",
+    model: "gpt-6.3-astra",
+    reasoningLevel: "persistent",
+  };
+  assert.equal(
+    formatWorkerModelLabel(preset, undefined),
+    "codex/gpt-6.3-astra (persistent)",
+  );
+  assert.equal(
+    formatWorkerModelLabel(preset, "max"),
+    "codex/gpt-6.3-astra (max)",
+  );
+  assert.equal(
+    formatWorkerModelLabel(preset, undefined, "codex/gpt-6.3-astra (low)"),
+    "codex/gpt-6.3-astra (low)",
+  );
+  assert.equal(formatWorkerModelLabel(undefined, "max"), null);
 });

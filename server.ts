@@ -426,10 +426,29 @@ function specialistsText(specialists: Specialist[] | null): string {
     ),
   ].join("\n");
 }
-function modelLabel(each: Specialist): string | null {
+function modelLabel(
+  each: Pick<Specialist, "providerId" | "model" | "reasoningLevel">,
+): string | null {
   return each.model === null
     ? null
     : `${each.providerId === null ? "" : `${each.providerId}/`}${each.model}${each.reasoningLevel === null ? "" : ` (${each.reasoningLevel})`}`;
+}
+/**
+ * Formats the model label shown for a running specialist in the Sages popover,
+ * applying any per-handoff `reasoningLevel` override (and preserving the
+ * existing label on follow-ups so a follow-up doesn't revert to the preset's
+ * default reasoning level).
+ */
+export function formatWorkerModelLabel(
+  listed: Pick<Specialist, "providerId" | "model" | "reasoningLevel"> | undefined,
+  reasoningLevel: string | undefined,
+  existingModel?: string | null,
+): string | null {
+  if (existingModel !== undefined) return existingModel;
+  if (listed === undefined) return null;
+  return modelLabel(
+    reasoningLevel === undefined ? listed : { ...listed, reasoningLevel },
+  );
 }
 /** bb's cap on one page of thread events. */
 const EVENT_PAGE = 100;
@@ -1901,7 +1920,7 @@ export default async function plugin(bb: BbPluginApi) {
             sageId: worker.sageId,
             specialist: nextStep!.specialist,
             startedAt: Date.now(),
-            model: listed === undefined ? null : modelLabel(listed),
+            model: formatWorkerModelLabel(listed, nextStep!.reasoningLevel),
             queued: 0,
             chain: {
               step: chain.step + 1,
@@ -3015,7 +3034,11 @@ export default async function plugin(bb: BbPluginApi) {
             delivery === "steered" && existing?.startedAt != null
               ? existing.startedAt
               : Date.now(),
-          model: listed === undefined ? null : modelLabel(listed),
+          model: formatWorkerModelLabel(
+            listed,
+            reasoningLevel,
+            thread !== undefined ? existing?.model : undefined,
+          ),
           queued,
           ...(chain === undefined ? {} : { chain }),
         });
