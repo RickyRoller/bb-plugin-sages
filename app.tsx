@@ -11,7 +11,9 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -27,6 +29,7 @@ import {
   useSdk,
   type NewThreadComposerProps,
   type NewThreadRequest,
+  type PluginMessageDirectiveMessage,
   type PluginNavPanelProps,
 } from "@get-bb/plugin-sdk/app";
 import type {
@@ -924,6 +927,19 @@ const mentionCache = new Map<string, Mention | null>();
 const ThreadMentions =
   createContext<ReadonlyMap<string, Mention | null>>(mentionCache);
 
+/**
+ * Thread/project context for plugin Markdown directives (e.g. `::inline-vis`)
+ * and code-fence renderers (e.g. ```` ```inline-vis ````) in a sage's logged
+ * chat. Null before a sage has had its first turn.
+ */
+interface MarkdownMessageContext {
+  sageId: string;
+  threadId: string;
+  projectId: string | null;
+}
+
+const SageMarkdownContext = createContext<MarkdownMessageContext | null>(null);
+
 /** The threads the messages mention, resolved once each per page load. */
 function collectMentionIds(
   messages: readonly ChatMessage[],
@@ -983,8 +999,16 @@ function useThreadMentions(
 }
 
 /** bb's Markdown, with thread mentions written as links to their threads. */
-function ChatMarkdown({ content }: { content: string }) {
+function ChatMarkdown({
+  content,
+  messageId,
+}: {
+  content: string;
+  messageId?: string;
+}) {
   const mentions = useContext(ThreadMentions);
+  const messageContext = useContext(SageMarkdownContext);
+  const fallbackId = useId();
   const linked = content
     .split(CODE)
     .map((part, index) =>
@@ -1000,7 +1024,21 @@ function ChatMarkdown({ content }: { content: string }) {
           }),
     )
     .join("");
-  return <Markdown content={linked} />;
+  const experimentalMessage = useMemo<PluginMessageDirectiveMessage | undefined>(
+    () =>
+      messageContext === null
+        ? undefined
+        : {
+            id: messageId ?? `sage:${messageContext.sageId}:${fallbackId}`,
+            threadId: messageContext.threadId,
+            turnId: null,
+            projectId: messageContext.projectId,
+          },
+    [messageContext, messageId, fallbackId],
+  );
+  return (
+    <Markdown content={linked} experimental_message={experimentalMessage} />
+  );
 }
 
 function renderChatMessage(
@@ -1030,7 +1068,13 @@ function renderChatMessage(
       </div>
     );
   }
-  return <ChatMarkdown key={message.i} content={message.text} />;
+  return (
+    <ChatMarkdown
+      key={message.i}
+      content={message.text}
+      messageId={`sage-msg:${message.i}`}
+    />
+  );
 }
 
 function threadLabelsFrom(
@@ -1438,6 +1482,21 @@ function SageChat({ sageId }: { sageId: string }) {
     sage.threadId !== shown?.threadId
       ? { threadId: sage.threadId, turnStart: sage.turnStart }
       : null;
+  const seedProjectId =
+    typeof sage?.defaults?.projectId === "string"
+      ? sage.defaults.projectId
+      : null;
+  const markdownContext = useMemo<MarkdownMessageContext | null>(
+    () =>
+      sage === undefined || sage.threadId === null
+        ? null
+        : {
+            sageId: sage.id,
+            threadId: sage.threadId,
+            projectId: sage.projectId ?? seedProjectId,
+          },
+    [sage?.id, sage?.threadId, sage?.projectId, seedProjectId],
+  );
 
   if (sages === null) {
     return (
@@ -1747,38 +1806,40 @@ function SageChat({ sageId }: { sageId: string }) {
           </div>
         </div>
       ) : (
-        <div ref={chatArea} className="relative flex min-h-0 flex-1 flex-col">
-          <SelectionAddToChat root={chatArea} draftKey={`sage:${sage.id}`} />
-          {shown === null ? (
-            <ScrollToEnd
-              watch={sage.stats.messages}
-              className="min-h-0 flex-1 overflow-y-auto"
-            >
-              <div className={CHAT_COLUMN}>
-                {/* ThreadChat's own padding, so nothing shifts when it
-                    takes over. */}
-                <div className="px-2 pb-3 pt-3">
-                  {transcript(null)}
-                  {outbox}
+        <SageMarkdownContext.Provider value={markdownContext}>
+          <div ref={chatArea} className="relative flex min-h-0 flex-1 flex-col">
+            <SelectionAddToChat root={chatArea} draftKey={`sage:${sage.id}`} />
+            {shown === null ? (
+              <ScrollToEnd
+                watch={sage.stats.messages}
+                className="min-h-0 flex-1 overflow-y-auto"
+              >
+                <div className={CHAT_COLUMN}>
+                  {/* ThreadChat's own padding, so nothing shifts when it
+                      takes over. */}
+                  <div className="px-2 pb-3 pt-3">
+                    {transcript(null)}
+                    {outbox}
+                  </div>
                 </div>
-              </div>
-            </ScrollToEnd>
-          ) : null}
-          {[shown, pending].map((turn) =>
-            turn === null ? null : (
-              <TurnView
-                // Keyed by thread, so the loaded view is shown in place.
-                key={turn.threadId}
-                turn={turn}
-                visible={turn === shown}
-                leading={transcript(turn)}
-                trailing={trailingFor(turn)}
-                asking={asking && turn.threadId === sage.threadId}
-                onReady={() => setShown(turn)}
-              />
-            ),
-          )}
-        </div>
+              </ScrollToEnd>
+            ) : null}
+            {[shown, pending].map((turn) =>
+              turn === null ? null : (
+                <TurnView
+                  // Keyed by thread, so the loaded view is shown in place.
+                  key={turn.threadId}
+                  turn={turn}
+                  visible={turn === shown}
+                  leading={transcript(turn)}
+                  trailing={trailingFor(turn)}
+                  asking={asking && turn.threadId === sage.threadId}
+                  onReady={() => setShown(turn)}
+                />
+              ),
+            )}
+          </div>
+        </SageMarkdownContext.Provider>
       )}
       {/* One composer for the life of the page, in the same place whatever
           the chat shows, so a draft survives turns starting and ending. */}
