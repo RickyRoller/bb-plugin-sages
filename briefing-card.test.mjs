@@ -17,7 +17,10 @@ for (const name of [
   "MutationObserver",
   "CustomEvent",
   "Event",
+  "KeyboardEvent",
   "MouseEvent",
+  "HTMLImageElement",
+  "HTMLVideoElement",
   "DocumentFragment",
   "HTMLInputElement",
 ]) {
@@ -41,6 +44,12 @@ const { loadPluginApp, renderSlot } =
   await import("@get-bb/plugin-sdk/testing/app");
 const { definePluginApp } = await import("@get-bb/plugin-sdk/app");
 const { BriefingCard, inferLinkKind } = await import("./briefing-card.tsx");
+const {
+  INITIAL_ZOOM_VIEW,
+  clampScale,
+  constrainView,
+  zoomAroundPoint,
+} = await import("./briefing-lightbox.tsx");
 const { foldTranscript, selectRolledMessageIds } =
   await import("./briefing-contract.ts");
 
@@ -235,10 +244,56 @@ test("BriefingCard renders sections, toggles details/history, and navigates thre
     );
     assert.ok(openShotBtn, "Image thumbnail button should exist");
     fireEvent.click(openShotBtn);
+    const lightbox = document.querySelector('[data-briefing-lightbox="true"]');
+    assert.ok(lightbox, "Clicking thumbnail should open lightbox dialog");
+    const lightboxImg = lightbox.querySelector(
+      'img[alt="Wallet home after login"]',
+    );
+    assert.ok(lightboxImg, "Lightbox should render the active image");
+
+    // Clicking the image itself should not close the lightbox.
+    fireEvent.click(lightboxImg);
+    assert.ok(
+      document.querySelector('[data-briefing-lightbox="true"]'),
+      "Single-clicking the image should keep the lightbox open",
+    );
+
+    // Zoom controls (+, -, double-click, keyboard, reset) work on images.
+    const zoomLevel = () =>
+      lightbox
+        .querySelector("[data-lightbox-zoom-level]")
+        ?.getAttribute("data-lightbox-zoom-level");
+    assert.equal(zoomLevel(), "100");
+
+    const zoomInBtn = lightbox.querySelector('button[aria-label="Zoom in"]');
+    assert.ok(zoomInBtn, "Zoom in button should exist");
+    fireEvent.click(zoomInBtn);
+    assert.equal(zoomLevel(), "150");
+    assert.match(lightboxImg.style.transform, /scale\(1\.5\)/u);
+
+    const zoomOutBtn = lightbox.querySelector('button[aria-label="Zoom out"]');
+    assert.ok(zoomOutBtn, "Zoom out button should exist");
+    fireEvent.click(zoomOutBtn);
+    assert.equal(zoomLevel(), "100");
+
+    // Double-clicking toggles zoom (100% -> 250% -> 100%).
+    fireEvent.doubleClick(lightboxImg);
+    assert.equal(zoomLevel(), "250");
+    fireEvent.doubleClick(lightboxImg);
+    assert.equal(zoomLevel(), "100");
+
+    // Keyboard shortcuts (+, 0) zoom and reset.
+    fireEvent.keyDown(window, { key: "+" });
+    assert.equal(zoomLevel(), "150");
+    fireEvent.keyDown(window, { key: "0" });
+    assert.equal(zoomLevel(), "100");
+
+    // Escape closes the lightbox.
+    fireEvent.keyDown(window, { key: "Escape" });
     assert.equal(
-      slot.container.querySelectorAll('img[alt="Wallet home after login"]').length,
-      2,
-      "Clicking thumbnail should open lightbox with the active image",
+      document.querySelector('[data-briefing-lightbox="true"]'),
+      null,
+      "Escape should close the lightbox",
     );
   } finally {
     slot.unmount();
@@ -481,5 +536,30 @@ test("foldTranscript keeps direct sage replies to user messages visible even for
   assert.deepEqual(
     briefingEntry.rolledMessages.map((msg) => msg.i),
     [342],
+  );
+});
+
+test("briefing lightbox zoom math clamps scale, preserves focal point, and constrains pan bounds", () => {
+  assert.equal(clampScale(0.2), 1);
+  assert.equal(clampScale(20), 8);
+  assert.equal(clampScale(Number.NaN), 1);
+
+  const zoomed = zoomAroundPoint(INITIAL_ZOOM_VIEW, 2, { x: 100, y: -50 });
+  assert.equal(zoomed.scale, 2);
+  assert.deepEqual(zoomed.offset, { x: -100, y: 50 });
+
+  // Panning beyond the scaled image overhang is clamped to the viewport edge.
+  const clamped = constrainView(
+    { scale: 2, offset: { x: 999, y: -999 } },
+    { width: 600, height: 400 },
+    { width: 800, height: 600 },
+  );
+  // maxX = (600*2 - 800)/2 = 200, maxY = (400*2 - 600)/2 = 100
+  assert.deepEqual(clamped, { scale: 2, offset: { x: 200, y: -100 } });
+
+  // Zooming back to 1x resets offset to origin.
+  assert.deepEqual(
+    zoomAroundPoint(zoomed, 1, { x: 100, y: -50 }),
+    INITIAL_ZOOM_VIEW,
   );
 });

@@ -28,6 +28,7 @@
     "briefing-media.ts",
     "briefing-media.test.ts",
     "briefing-card.tsx",
+    "briefing-lightbox.tsx",
     "briefings.test.ts",
     "envoys.ts",
     "harness.ts",

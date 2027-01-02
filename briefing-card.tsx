@@ -1,11 +1,11 @@
 import { useCallback, useState, type ReactNode } from "react";
 import {
-  experimental_ImageLightbox as ImageLightbox,
   experimental_usePluginId as usePluginId,
   UrlLink,
   useBbNavigate,
 } from "@get-bb/plugin-sdk/app";
 import { Icon } from "@/components/ui/icon";
+import { BriefingLightbox } from "./briefing-lightbox";
 import {
   briefingMediaUrl,
   resolveProgress,
@@ -372,13 +372,13 @@ function MediaStrip({
           />
         ))}
       </div>
-      <ImageLightbox
+      <BriefingLightbox
         isOpen={active !== null}
-        imageSrc={activeSrc}
-        imageAlt={activeTitle}
+        src={activeSrc}
+        alt={activeTitle}
         title={activeTitle}
         mediaType={active?.kind ?? "image"}
-        hasMultipleImages={count > 1}
+        hasMultiple={count > 1}
         onPrevious={count > 1 ? onPrevious : undefined}
         onNext={count > 1 ? onNext : undefined}
         navigationStatus={navigationStatus}
