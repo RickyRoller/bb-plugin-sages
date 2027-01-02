@@ -9,6 +9,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "@/components/ui/icon";
+import { usePortalScopeProps } from "@/lib/portal-scope";
 
 export const LIGHTBOX_MIN_SCALE = 1;
 export const LIGHTBOX_MAX_SCALE = 8;
@@ -185,6 +186,7 @@ export function BriefingLightbox({
   onNext,
 }: BriefingLightboxProps) {
   const titleId = useId();
+  const portalScopeProps = usePortalScopeProps();
   const [viewport, setViewport] = useState<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const [view, setView] = useState<ZoomView>(INITIAL_ZOOM_VIEW);
@@ -208,6 +210,7 @@ export function BriefingLightbox({
     startView: ZoomView;
   } | null>(null);
   const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  const lastClickZoomInAtRef = useRef<number>(0);
 
   const isImage = mediaType === "image" && src !== null;
   const isZoomed = view.scale > LIGHTBOX_MIN_SCALE + 0.001;
@@ -241,6 +244,7 @@ export function BriefingLightbox({
     dragRef.current = null;
     pinchRef.current = null;
     gestureRef.current = null;
+    lastClickZoomInAtRef.current = 0;
   }, []);
 
   const zoomIn = useCallback(() => {
@@ -422,7 +426,8 @@ export function BriefingLightbox({
 
       if (
         event.touches.length === 1 &&
-        event.target instanceof HTMLImageElement
+        event.target instanceof HTMLImageElement &&
+        viewRef.current.scale > LIGHTBOX_MIN_SCALE + 0.01
       ) {
         const touch = event.touches.item(0);
         if (touch !== null) {
@@ -436,7 +441,7 @@ export function BriefingLightbox({
           ) {
             if (event.cancelable) event.preventDefault();
             lastTapRef.current = null;
-            toggleDoubleZoom(touch.clientX, touch.clientY);
+            resetZoom();
           } else {
             lastTapRef.current = {
               time: now,
@@ -508,7 +513,7 @@ export function BriefingLightbox({
       viewport.removeEventListener("touchend", onTouchEnd);
       viewport.removeEventListener("touchcancel", onTouchEnd);
     };
-  }, [isOpen, isImage, viewport, applyView, toggleDoubleZoom]);
+  }, [isOpen, isImage, viewport, applyView, resetZoom]);
 
   const onPointerDown = useCallback(
     (event: ReactPointerEvent<HTMLImageElement>) => {
@@ -554,9 +559,23 @@ export function BriefingLightbox({
     [],
   );
 
+  const onImageClick = useCallback(
+    (event: ReactMouseEvent<HTMLImageElement>) => {
+      event.stopPropagation();
+      if (!isZoomed) {
+        lastClickZoomInAtRef.current = Date.now();
+        toggleDoubleZoom(event.clientX, event.clientY);
+      }
+    },
+    [isZoomed, toggleDoubleZoom],
+  );
+
   const onDoubleClick = useCallback(
     (event: ReactMouseEvent<HTMLImageElement>) => {
       event.stopPropagation();
+      if (Date.now() - lastClickZoomInAtRef.current < 400) {
+        return;
+      }
       toggleDoubleZoom(event.clientX, event.clientY);
     },
     [toggleDoubleZoom],
@@ -571,6 +590,7 @@ export function BriefingLightbox({
   const dialog = (
     <div
       ref={setViewport}
+      {...portalScopeProps}
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
@@ -670,7 +690,7 @@ export function BriefingLightbox({
           src={src}
           alt={alt}
           draggable={false}
-          onClick={(event) => event.stopPropagation()}
+          onClick={onImageClick}
           onDoubleClick={onDoubleClick}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}

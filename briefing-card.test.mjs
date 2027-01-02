@@ -246,25 +246,38 @@ test("BriefingCard renders sections, toggles details/history, and navigates thre
     fireEvent.click(openShotBtn);
     const lightbox = document.querySelector('[data-briefing-lightbox="true"]');
     assert.ok(lightbox, "Clicking thumbnail should open lightbox dialog");
+    assert.ok(
+      lightbox.hasAttribute("data-bb-portaled-overlay") &&
+        lightbox.hasAttribute("data-bb-plugin-root"),
+      "Portaled lightbox must include BB plugin CSS scope attributes",
+    );
     const lightboxImg = lightbox.querySelector(
       'img[alt="Wallet home after login"]',
     );
     assert.ok(lightboxImg, "Lightbox should render the active image");
 
-    // Clicking the image itself should not close the lightbox.
-    fireEvent.click(lightboxImg);
-    assert.ok(
-      document.querySelector('[data-briefing-lightbox="true"]'),
-      "Single-clicking the image should keep the lightbox open",
-    );
-
-    // Zoom controls (+, -, double-click, keyboard, reset) work on images.
     const zoomLevel = () =>
       lightbox
         .querySelector("[data-lightbox-zoom-level]")
         ?.getAttribute("data-lightbox-zoom-level");
     assert.equal(zoomLevel(), "100");
 
+    // Single-clicking the image zooms in (matching cursor-zoom-in) and keeps the lightbox open.
+    fireEvent.click(lightboxImg);
+    assert.ok(
+      document.querySelector('[data-briefing-lightbox="true"]'),
+      "Single-clicking the image should keep the lightbox open",
+    );
+    assert.equal(zoomLevel(), "250");
+    assert.match(lightboxImg.style.transform, /scale\(2\.5\)/u);
+
+    // Clicking the Reset zoom button returns to 100%.
+    const resetBtn = lightbox.querySelector('button[aria-label="Reset zoom"]');
+    assert.ok(resetBtn, "Reset zoom button should appear when zoomed");
+    fireEvent.click(resetBtn);
+    assert.equal(zoomLevel(), "100");
+
+    // Zoom controls (+, -) work on images.
     const zoomInBtn = lightbox.querySelector('button[aria-label="Zoom in"]');
     assert.ok(zoomInBtn, "Zoom in button should exist");
     fireEvent.click(zoomInBtn);
